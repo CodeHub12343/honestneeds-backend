@@ -929,7 +929,7 @@ router.get('/my-stats', authMiddleware, CampaignController.getUserStats || ((req
 
 /**
  * GET /campaigns/platform-stats
- * Public counters for the landing-page hero: live campaigns, distinct
+ * Public counters for the landing-page hero: open campaigns, members, distinct
  * supporters, total funds moved (donations the creator has confirmed only). Cached in-process
  * for 60s so the landing page is never slower than one DB round-trip.
  */
@@ -945,21 +945,23 @@ router.get('/platform-stats', async (req, res) => {
       return res.status(200).json({ success: true, data: _platformStatsCache.data });
     }
 
-    const [campaignsCount, donationAgg, distinctSupporters] = await Promise.all([
+    const [campaignsCount, donationAgg, distinctSupporters, membersCount] = await Promise.all([
       Campaign.countDocuments({
         deleted_at: { $in: [null, undefined] },
-        status: { $in: ['active', 'completed', 'published'] },
+        status: 'active',
       }),
       Transaction.aggregate([
         { $match: CONFIRMED_GIFTS },
         { $group: { _id: null, total_cents: { $sum: '$amount_cents' } } },
       ]),
       Transaction.distinct('supporter_id', CONFIRMED_GIFTS),
+      require('../models/User').countDocuments({ deleted_at: null, blocked: { $ne: true } }),
     ]);
 
     const totalCents = (donationAgg[0] && donationAgg[0].total_cents) || 0;
     const data = {
       campaigns: campaignsCount || 0,
+      members: membersCount || 0,
       supporters: Array.isArray(distinctSupporters) ? distinctSupporters.filter(Boolean).length : 0,
       funds_moved_cents: totalCents,
     };
