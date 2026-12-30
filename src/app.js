@@ -440,6 +440,15 @@ const startServer = async () => {
       logger.error('Failed to seed default missions', { error: error.message });
     }
     
+    // Must come before the job that closes campaigns
+    let mayClose = true;
+    try {
+      await require('./jobs/ExtendOverdueOnce')();
+    } catch (error) {
+      mayClose = false;
+      logger.error('Could not give overdue campaigns more time, so none will be closed until the next start', { error: error.message });
+    }
+
     // Initialize background jobs
     const ProcessShareHoldsJob = require('./jobs/ProcessShareHolds');
     const CompleteExpiredCampaignsJob = require('./jobs/CompleteExpiredCampaigns');
@@ -507,6 +516,7 @@ const startServer = async () => {
 
     // Hourly, so a campaign ends close to when its page says it will
     const completeExpiredCampaignsJob = cron.schedule('5 * * * *', async () => {
+      if (!mayClose) return;
       logger.info('⏰ Starting scheduled CompleteExpiredCampaigns job');
       try {
         const result = await CompleteExpiredCampaignsJob.run();
