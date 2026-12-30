@@ -61,7 +61,6 @@ const stripeWebhookLogSchema = new mongoose.Schema(
     received_at: {
       type: Date,
       default: () => new Date(),
-      index: true,
       description: 'When webhook was received by our system'
     },
 
@@ -121,14 +120,12 @@ const stripeWebhookLogSchema = new mongoose.Schema(
     replay_suspected: {
       type: Boolean,
       default: false,
-      index: true,
       description: 'True if event timestamp is too old (possible replay attack)'
     },
 
     duplicate: {
       type: Boolean,
       default: false,
-      index: true,
       description: 'True if this event was already processed'
     },
 
@@ -169,7 +166,6 @@ const stripeWebhookLogSchema = new mongoose.Schema(
 );
 
 // ===== INDEXES =====
-stripeWebhookLogSchema.index({ event_id: 1 }, { unique: true });
 stripeWebhookLogSchema.index({ event_type: 1, status: 1 });
 stripeWebhookLogSchema.index({ received_at: -1 });
 stripeWebhookLogSchema.index({ replay_suspected: 1 });
@@ -277,6 +273,5 @@ stripeWebhookLogSchema.statics.getStatistics = async function(hoursPast = 24) {
 };
 
 // ===== ENSURE INDEXES =====
-stripeWebhookLogSchema.index({ event_id: 1 }, { unique: true, sparse: true });
 
 module.exports = mongoose.model('StripeWebhookLog', stripeWebhookLogSchema);

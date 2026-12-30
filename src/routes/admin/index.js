@@ -43,6 +43,13 @@ const router = express.Router();
 // Global guard for the entire admin surface.
 router.use(authMiddleware, requireAdmin);
 
+// A mistyped link is something we couldn't find, not a fault on our side.
+for (const name of ['userId', 'reportId', 'campaignId', 'commentId', 'boostId', 'transactionId', 'submissionId', 'alertId', 'assessmentId', 'id']) {
+  router.param(name, (req, res, next, value) =>
+    /^[a-f\d]{24}$/i.test(value) ? next() : res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'We couldn’t find that. It may have been removed' } })
+  );
+}
+
 // Who am I + my effective permissions (handy for the admin SPA).
 router.get('/me', (req, res) => {
   res.json({
@@ -97,9 +104,9 @@ router.post('/moderation/comments/:commentId/action', requirePermission(PERMISSI
 // ── AD-03 User management ───────────────────────────────────────────────
 router.get('/users', requirePermission(PERMISSIONS.USER_VIEW), UserAdminController.listUsers);
 router.get('/users/:userId', requirePermission(PERMISSIONS.USER_VIEW), UserAdminController.getUserDetail);
-router.get('/users/:userId/export', requirePermission(PERMISSIONS.USER_VIEW), UserAdminController.exportUserData);
-router.patch('/users/:userId/verify', requirePermission(PERMISSIONS.USER_MANAGE), UserAdminController.verifyUser);
-router.patch('/users/:userId/reject-verification', requirePermission(PERMISSIONS.USER_MANAGE), UserAdminController.rejectVerification);
+router.get('/users/:userId/export', requirePermission(PERMISSIONS.USER_MANAGE), UserAdminController.exportUserData);
+router.patch('/users/:userId/verify', requirePermission(PERMISSIONS.VERIFICATION_ACT), UserAdminController.verifyUser);
+router.patch('/users/:userId/reject-verification', requirePermission(PERMISSIONS.VERIFICATION_ACT), UserAdminController.rejectVerification);
 router.patch('/users/:userId/block', requirePermission(PERMISSIONS.USER_MANAGE), UserAdminController.blockUser);
 router.patch('/users/:userId/unblock', requirePermission(PERMISSIONS.USER_MANAGE), UserAdminController.unblockUser);
 router.patch('/users/:userId/restore', requirePermission(PERMISSIONS.USER_MANAGE), UserAdminController.restoreUser);
@@ -108,8 +115,8 @@ router.delete('/users/:userId', requirePermission(PERMISSIONS.USER_DELETE), User
 
 // Abuse reports (part of AD-03 / AD-08 trust workflow).
 router.get('/reports', requirePermission(PERMISSIONS.USER_VIEW), UserAdminController.listReports);
-router.patch('/reports/:reportId/resolve', requirePermission(PERMISSIONS.USER_MANAGE), UserAdminController.resolveReport);
-router.patch('/reports/:reportId/dismiss', requirePermission(PERMISSIONS.USER_MANAGE), UserAdminController.dismissReport);
+router.patch('/reports/:reportId/resolve', requirePermission(PERMISSIONS.USER_MANAGE, PERMISSIONS.CAMPAIGN_MODERATION_ACT), UserAdminController.resolveReport);
+router.patch('/reports/:reportId/dismiss', requirePermission(PERMISSIONS.USER_MANAGE, PERMISSIONS.CAMPAIGN_MODERATION_ACT), UserAdminController.dismissReport);
 
 // ── AD-04 Financial oversight ───────────────────────────────────────────
 router.get('/finance/overview', requirePermission(PERMISSIONS.FINANCE_VIEW), FinanceController.getOverview);
@@ -187,12 +194,12 @@ router.post('/fraud/alerts/:alertId/action', requirePermission(PERMISSIONS.FRAUD
 router.post('/fraud/assessments/:assessmentId/review', requirePermission(PERMISSIONS.FRAUD_ACT), FraudController.reviewAssessment);
 
 // ── AD-07 Platform configuration ────────────────────────────────────────
-router.get('/config/feature-flags', requirePermission(PERMISSIONS.CONFIG_VIEW), ConfigController.getFeatureFlags);
 router.get('/config', requirePermission(PERMISSIONS.CONFIG_VIEW), ConfigController.getAll);
 router.get('/config/:key', requirePermission(PERMISSIONS.CONFIG_VIEW), ConfigController.getByKey);
 router.put('/config/:key', requirePermission(PERMISSIONS.CONFIG_MANAGE), ConfigController.updateByKey);
-router.get('/broadcasts', requirePermission(PERMISSIONS.CONFIG_VIEW), ConfigController.listBroadcasts);
-router.post('/broadcasts', requirePermission(PERMISSIONS.CONFIG_MANAGE), ConfigController.createBroadcast);
+router.get('/broadcasts/audience', requirePermission(PERMISSIONS.MARKETING_SEND), ConfigController.countAudience);
+router.get('/broadcasts', requirePermission(PERMISSIONS.MARKETING_VIEW), ConfigController.listBroadcasts);
+router.post('/broadcasts', requirePermission(PERMISSIONS.MARKETING_SEND), ConfigController.createBroadcast);
 
 // ── AI subsystem oversight (usage, cost, generation log) ────────────────
 router.get('/ai/overview', requirePermission(PERMISSIONS.AI_VIEW), AIAdminController.getOverview);

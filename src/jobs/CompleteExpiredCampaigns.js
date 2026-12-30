@@ -1,9 +1,9 @@
 /**
  * Complete Expired Campaigns Job
- * Scheduled job that runs daily to complete campaigns past their end date
+ * Scheduled job that runs hourly to complete campaigns past their end date
  * 
  * Execution:
- * - Runs daily at midnight UTC
+ * - Runs hourly
  * - Finds all active campaigns where end_date has passed
  * - Completes each campaign (triggering payout)
  * - Logs results and errors
@@ -31,7 +31,7 @@ class CompleteExpiredCampaignsJob {
       const expiredCampaigns = await Campaign.find({
         status: 'active',
         end_date: { $lte: now },
-        locked: false,
+        is_deleted: { $ne: true },
       }).sort({ end_date: 1 });
 
       winstonLogger.info('📊 CompleteExpiredCampaignsJob: Found expired campaigns', {
@@ -132,7 +132,7 @@ class CompleteExpiredCampaignsJob {
       const pendingExpiry = await Campaign.find({
         status: 'active',
         end_date: { $lte: now },
-        locked: false,
+        is_deleted: { $ne: true },
       });
 
       const wilExpireSoon = await Campaign.find({

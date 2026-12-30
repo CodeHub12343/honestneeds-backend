@@ -10,6 +10,9 @@ const analyticsCache = require('../utils/analyticsCache');
 const Campaign = require('../models/Campaign');
 const { findCampaignByAnyId } = require('../utils/resolveCampaign');
 const Transaction = require('../models/Transaction');
+
+// Gifts the creator has confirmed. Rewards and unconfirmed gifts are kept in the same list.
+const REAL_GIFTS = { transaction_type: 'donation', status: 'verified' };
 const ShareTracking = require('../models/ShareTracking');
 const User = require('../models/User');
 const QRCode = require('../models/QRCode');
@@ -1043,11 +1046,11 @@ const AnalyticsController = {
       }
 
       // Get donation data
-      const donations = await Transaction.find({ campaign_id: campaign._id }).lean();
+      const donations = await Transaction.find({ campaign_id: campaign._id, ...REAL_GIFTS }).lean();
 
       // Calculate metrics
       const totalDonations = donations.length;
-      const totalAmount = donations.reduce((sum, d) => sum + (d.amount || 0), 0);
+      const totalAmount = donations.reduce((sum, d) => sum + (d.amount_cents || 0), 0);
       const averageDonation = totalDonations > 0 ? Math.round(totalAmount / totalDonations) : 0;
 
       // Group by date
@@ -1058,14 +1061,14 @@ const AnalyticsController = {
           donationsByDate[date] = { date, count: 0, total: 0 };
         }
         donationsByDate[date].count += 1;
-        donationsByDate[date].total += donation.amount || 0;
+        donationsByDate[date].total += donation.amount_cents || 0;
       });
 
       // Get top donors (but mask email for privacy)
-      const topDonors = await Donation.find({ campaign_id: campaign._id })
-        .sort({ amount: -1 })
+      const topDonors = await Transaction.find({ campaign_id: campaign._id, ...REAL_GIFTS, is_anonymous: { $ne: true } })
+        .sort({ amount_cents: -1 })
         .limit(10)
-        .populate('donor_id', 'display_name -email')
+        .populate('supporter_id', 'display_name -email')
         .lean();
 
       return res.status(200).json({
@@ -1077,8 +1080,8 @@ const AnalyticsController = {
           average_donation: averageDonation,
           timeline: Object.values(donationsByDate).sort((a, b) => a.date.localeCompare(b.date)),
           top_donors: topDonors.map((d) => ({
-            donor: d.donor_id,
-            amount: d.amount,
+            donor: d.supporter_id,
+            amount: d.amount_cents,
             date: d.created_at,
             message: d.message ? 'Yes' : 'No',
           })),
@@ -1125,9 +1128,10 @@ const AnalyticsController = {
       }
 
       // Get campaigns with recent donations
-      const trendingByDonations = await Donation.aggregate([
+      const trendingByDonations = await Transaction.aggregate([
         {
           $match: {
+            ...REAL_GIFTS,
             created_at: { $gte: startDate, $lte: now },
           },
         },
@@ -1135,8 +1139,8 @@ const AnalyticsController = {
           $group: {
             _id: '$campaign_id',
             total_donations: { $sum: 1 },
-            total_amount: { $sum: '$amount' },
-            avg_donation: { $avg: '$amount' },
+            total_amount: { $sum: '$amount_cents' },
+            avg_donation: { $avg: '$amount_cents' },
           },
         },
         {
@@ -1229,33 +1233,36 @@ const AnalyticsController = {
         status: 'active',
       });
 
-      const totalDonations = await Donation.countDocuments({
+      const totalDonations = await Transaction.countDocuments({
+        ...REAL_GIFTS,
         created_at: { $gte: startDate, $lte: now },
       });
 
-      const totalDonationAmount = await Donation.aggregate([
+      const totalDonationAmount = await Transaction.aggregate([
         {
           $match: {
+            ...REAL_GIFTS,
             created_at: { $gte: startDate, $lte: now },
           },
         },
         {
           $group: {
             _id: null,
-            total: { $sum: '$amount' },
+            total: { $sum: '$amount_cents' },
           },
         },
       ]);
 
-      const activeUsers = await Donation.aggregate([
+      const activeUsers = await Transaction.aggregate([
         {
           $match: {
+            ...REAL_GIFTS,
             created_at: { $gte: startDate, $lte: now },
           },
         },
         {
           $group: {
-            _id: '$donor_id',
+            _id: '$supporter_id',
           },
         },
         {
@@ -1317,10 +1324,10 @@ const AnalyticsController = {
       }
 
       if (type === 'donations' || type === 'all') {
-        const donations = await Donation.find()
-          .select('campaign_id donor_id amount status created_at')
+        const donations = await Transaction.find({ transaction_type: 'donation' })
+          .select('campaign_id supporter_id amount_cents status created_at')
           .populate('campaign_id', 'title')
-          .populate('donor_id', 'display_name email')
+          .populate('supporter_id', 'display_name email')
           .lean();
         analyticsData.donations = donations;
       }

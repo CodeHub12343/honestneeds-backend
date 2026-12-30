@@ -1,54 +1,42 @@
 require('dotenv').config();
 
-console.log('[STARTUP] 1. dotenv loaded');
 
 // Validate environment configuration before anything else
 const { validateEnvironment } = require('./config/environment');
 
-console.log('[STARTUP] 2. validateEnvironment imported');
 
 try {
   validateEnvironment();
-  console.log('[STARTUP] 3. Environment validated');
 } catch (error) {
   console.error('[STARTUP] Environment validation failed:', error.message);
   process.exit(1);
 }
 
+const { badIdIsNotFound, hideInternals, keepRunning } = require('./middleware/safeErrors');
+keepRunning();
+
 const express = require('express');
-console.log('[STARTUP] 4. express loaded');
 const helmet = require('helmet');
-console.log('[STARTUP] 5. helmet loaded');
 const cors = require('cors');
-console.log('[STARTUP] 6. cors loaded');
 const rateLimit = require('express-rate-limit');
-console.log('[STARTUP] 7. rateLimit loaded');
 const cookieParser = require('cookie-parser');
-console.log('[STARTUP] 7.5. cookieParser loaded');
 
 let logger;
-console.log('[STARTUP] 8. About to load winstonLogger');
 try {
   logger = require('./utils/winstonLogger');
-  console.log('[STARTUP] 9. winstonLogger loaded, type:', typeof logger);
-  console.log('[STARTUP] 10. checking error method:', typeof logger.error);
   if (typeof logger.error !== 'function') {
     throw new Error('Logger does not have error method');
   }
-  console.log('[STARTUP] 11. Logger OK');
 } catch (error) {
   console.error('[STARTUP] CRITICAL: Failed to load logger:', error.message);
   console.error('[STARTUP] Stack:', error.stack);
   process.exit(1);
 }
 
-console.log('[STARTUP] 12. About to load middleware');
-let requestLogger, errorLogger;
+let requestLogger;
 try {
   const middleware = require('./middleware/requestLogger');
   requestLogger = middleware.requestLogger;
-  errorLogger = middleware.errorLogger;
-  console.log('[STARTUP] 13. Middleware loaded OK');
 } catch (error) {
   logger.error('Failed to load requestLogger middleware', { message: error.message });
   throw error;
@@ -58,7 +46,6 @@ let errorHandler;
 try {
   const eh = require('./middleware/errorHandler');
   errorHandler = eh.errorHandler;
-  console.log('[STARTUP] 14. ErrorHandler loaded OK');
 } catch (error) {
   logger.error('Failed to load errorHandler middleware',  { message: error.message });
   throw error;
@@ -67,7 +54,6 @@ try {
 let errorTracker;
 try {
   errorTracker = require('./utils/errorTracker');
-  console.log('[STARTUP] 15. ErrorTracker loaded OK');
 } catch (error) {
   logger.error('Failed to load errorTracker', { message: error.message });
   throw error;
@@ -88,43 +74,26 @@ app.set('trust proxy', 1);
 // Security Middleware
 app.use(helmet());
 
-// CORS Configuration - Apply to ALL routes
+// Which websites may use this API from a visitor's browser. For another address,
+// such as a test copy of the site, list it in ALLOWED_ORIGINS (commas between).
+// Never a pattern: anyone can register a name like honestneeds-x.vercel.app.
+const allowedOrigins = new Set(
+  [
+    process.env.FRONTEND_URL,
+    'https://honestneed.com',
+    'https://www.honestneed.com',
+    'https://honestneeds.onrender.com',
+    'https://honestneeds.vercel.app',
+    ...(process.env.ALLOWED_ORIGINS || '').split(','),
+  ]
+    .map((origin) => origin?.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
 const corsOptions = {
-  // In development, be permissive with origins; in production, use specific domain
-  origin: function(origin, callback) {
-    if (process.env.NODE_ENV === 'production') {
-      // Get frontend URL from environment, with fallback to production domain
-      const frontendUrl = process.env.FRONTEND_URL || 'https://www.honestneed.com';
-      const allowedOrigins = [
-        frontendUrl,
-        'https://honestneed.com', // Production domain (without www)
-        'https://www.honestneed.com', // Production domain (with www) - CRITICAL for CORS
-        'https://honestneeds.onrender.com', // Legacy Render production (backward compatibility)
-        'https://honestneeds-*.onrender.com', // Render preview deployments
-        'https://honestneeds.vercel.app', // Legacy Vercel production
-        'https://honestneeds-*.vercel.app', // Legacy Vercel preview deployments
-        'https://honestneeds-production-5454.up.railway.app', // Railway production
-        'https://honestneeds-*.up.railway.app', // Railway preview deployments
-      ];
-
-      // Check if origin matches allowed list (exact match or wildcard pattern)
-      const isAllowed = !origin ||
-                        allowedOrigins.includes(origin) ||
-                        /^https:\/\/honestneeds-.*\.onrender\.com$/.test(origin) ||
-                        /^https:\/\/honestneeds-.*\.vercel\.app$/.test(origin) ||
-                        /^https:\/\/honestneeds-.*\.up\.railway\.app$/.test(origin);
-      
-      if (isAllowed) {
-        logger.debug(`✅ CORS allowed origin: ${origin}`);
-        callback(null, true);
-      } else {
-        logger.warn(`⚠️ CORS rejected origin: ${origin}`);
-        callback(new Error('Not allowed by CORS'));
-      }
-    } else {
-      // In development, allow any origin
-      callback(null, true);
-    }
+  origin(origin, callback) {
+    // On your own computer any address may ask. Refusing leaves the headers out,
+    // and the browser does the rest.
+    callback(null, process.env.NODE_ENV !== 'production' || !origin || allowedOrigins.has(origin));
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS', 'HEAD'],
@@ -143,41 +112,14 @@ const corsOptions = {
 
 app.use(cors(corsOptions));
 
-// Explicit CORS headers middleware for static files
+// Uploaded pictures are public and need no login, so any page may show them.
 app.use('/uploads', (req, res, next) => {
-  logger.info('📥 [UPLOADS] Request received', {
-    method: req.method,
-    url: req.path,
-    origin: req.headers.origin,
-    userAgent: req.headers['user-agent']?.substring(0, 50),
-  });
-
-  // For static files, always use explicit origin - no wildcard with credentials
-  let origin = req.headers.origin || process.env.FRONTEND_URL || 'http://localhost:3000';
-  
-  // Set CORS headers for static files
-  // NOTE: Don't use credentials for static files - they don't need it and it causes browser issues
-  res.setHeader('Access-Control-Allow-Origin', origin);
-  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type, Content-Range');
-  res.setHeader('Cache-Control', 'public, max-age=86400'); // Cache for 24 hours
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  // Allow images to be loaded cross-origin
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.removeHeader('Access-Control-Allow-Credentials');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-  // DO NOT set Access-Control-Allow-Credentials for static files!
-  
-  logger.info('📤 [UPLOADS] CORS headers set', {
-    'Access-Control-Allow-Origin': origin,
-    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-  });
-  
-  // Handle OPTIONS preflight requests
-  if (req.method === 'OPTIONS') {
-    logger.info('✅ [UPLOADS] OPTIONS preflight request handled');
-    return res.sendStatus(200);
-  }
-  
+  // An uploaded file must never run as a page of ours
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
   next();
 });
 
@@ -189,31 +131,27 @@ app.use('/uploads', express.static('uploads', {
 // Rate Limiting
 const limiter = rateLimit({
   windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
-  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS, 10) || 100,
-  message: 'Too many requests from this IP, please try again later.',
+  // One page makes up to a dozen requests, and a family or office shares an
+  // address, so a small number here locks out real people.
+  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS, 10) || 1000,
+  message: { success: false, error: 'TOO_MANY_REQUESTS', message: 'That’s a lot of requests in a short time. Wait a few minutes, then try again.' },
   standardHeaders: true,
   legacyHeaders: false,
 });
 
 app.use('/api/', limiter);
+app.use('/api/', badIdIsNotFound, hideInternals);
 
 // ✅ CRITICAL: Stripe Webhook Routes MUST be before body parsers
 // Webhook needs raw body for signature verification (express.raw middleware)
 // If body parsers consume the body first, signature verification fails
 app.use('/api/webhooks', require('./routes/webhookRoutes'));
 
-// Body Parser Middleware - Applied AFTER webhooks so they can use raw body
-// ✅ FIX: Conditionally skip JSON/URL parsing for multipart/form-data
-// This prevents consuming the request stream before uploadMiddleware can read it
-app.use(express.json({ 
-  limit: '10mb',
-  skip: (req) => req.headers['content-type']?.includes('multipart/form-data')
-}));
-app.use(express.urlencoded({ 
-  limit: '10mb', 
-  extended: true,
-  skip: (req) => req.headers['content-type']?.includes('multipart/form-data')
-}));
+// Body parsers come after the webhooks, which need the untouched bytes. Files
+// are sent as multipart forms, so nothing here needs to be large.
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ limit: '1mb', extended: true }));
+app.use(require('./middleware/cleanInput'));
 
 // Cookie Parser Middleware - parses cookies from requests
 app.use(cookieParser());
@@ -231,9 +169,6 @@ app.use(require('./middleware/localeResolver'));
 
 // Request Logging Middleware
 app.use(requestLogger);
-
-// Error Logging Middleware (catches errors from routes)
-app.use(errorLogger);
 
 // Health Check Routes
 app.use('/health', require('./routes/healthRoutes'));
@@ -255,6 +190,8 @@ app.get('/', (req, res) => {
 // API Routes
 app.use('/api/auth', require('./routes/authRoutes'));
 app.use('/api/users', require('./routes/userRoutes'));
+// Drafts, deleted and turned-down campaigns are hidden from everyone but their owner
+app.use('/api/campaigns/:campaignRef', require('./utils/campaignAccess').campaignGate);
 app.use('/api/campaigns', require('./routes/campaignRoutes'));
 // ✅ NEW: Prayer Support Feature Routes (prayer submission, moderation, analytics)
 app.use('/api/campaigns', require('./routes/prayerRoutes'));
@@ -270,13 +207,14 @@ app.use('/api/admin/prayers', require('./routes/adminPrayerRoutes'));
 // ✅ Admin System (AD-01..AD-10) — rebuilt from scratch with granular RBAC,
 // per-route permissions, and full audit logging. See src/routes/admin/index.js.
 app.use('/api/admin', require('./routes/admin'));
+// Members reporting a campaign, post, comment or video
+app.use('/api/reports', require('./routes/reportRoutes'));
 app.use('/api/payment-methods', require('./routes/paymentMethodRoutes'));
 app.use('/api/volunteers', require('./routes/volunteerRoutes'));
 app.use('/api/analytics', require('./routes/analyticsRoutes'));
 // ✅ NEW: Comprehensive Metrics & Reporting (time-series, trends, cohorts, predictions)
 app.use('/api/metrics', require('./routes/metricsRoutes'));
-app.use('/api/share', require('./routes/shareReferralRoutes'));
-app.use('/api/share', require('./routes/sharev2Routes')); // Production-ready sharing endpoints (12 endpoints)
+app.get('/api/share/leaderboard', require('./controllers/ShareController').getLeaderboard);
 // ✅ NEW: WebSocket Notifications & Real-time Updates (Phase 4)
 app.use('/api/notifications', require('./routes/notificationRoutes'));
 
@@ -351,9 +289,6 @@ app.post('/api/referral/track', recordReferralClick);
 app.post('/api/referral/generate-url', authMiddleware, generateReferralUrl);
 app.post('/api/referral/validate-url', validateReferralUrl);
 
-// 🔧 DEBUG ROUTES (Development only - remove before production)
-app.use('/api/debug', require('./routes/debugRoutes'));
-
 // ⚠️ CRITICAL: Generic catch-all MUST be LAST - after ALL specific /api/* routes
 app.use('/api', require('./routes/shareRoutes')); // User share analytics endpoints: /user/shares, /user/referral-performance
 
@@ -364,7 +299,6 @@ app.use((req, res) => {
     error: {
       code: 'NOT_FOUND',
       message: 'The requested endpoint does not exist',
-      path: req.path,
     },
   });
 });
@@ -384,9 +318,10 @@ const connectDB = async () => {
       // The connection URI has no database path, so without dbName Mongoose
       // silently uses the default "test" database. Pin it to MONGODB_DB.
       dbName: process.env.MONGODB_DB || 'honestneed-dev',
-      serverSelectionTimeoutMS: 5000,
+      // A slow line can need ten seconds or more for the first connection
+      serverSelectionTimeoutMS: 15000,
       socketTimeoutMS: 10000,
-      connectTimeoutMS: 10000,
+      connectTimeoutMS: 15000,
       retryWrites: true,
       w: 'majority',
     });
@@ -413,7 +348,8 @@ const connectDB = async () => {
 };
 
 // Start Server
-const PORT = process.env.API_PORT || 5000;
+// Hosting services set PORT; API_PORT is for running it on your own computer.
+const PORT = process.env.API_PORT || process.env.PORT || 5000;
 
 const startServer = async () => {
   try {
@@ -424,8 +360,18 @@ const startServer = async () => {
     // const socketIO = require('socket.io');
     // const { initializeSocketHandlers } = require('./websocket/socketHandlers');
 
-    // Connect to MongoDB first
-    await connectDB();
+    // The database first. A short network problem shouldn't keep the site down,
+    // so try for a few minutes before giving up.
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await connectDB();
+        break;
+      } catch (error) {
+        if (attempt >= 10) throw error;
+        logger.warn(`Trying the database again (${attempt + 1} of 10)`);
+        await new Promise((done) => setTimeout(done, 5000));
+      }
+    }
     
     // ✅ NEW: Create HTTP server with WebSocket support
     const server = http.createServer(app);
@@ -502,8 +448,22 @@ const startServer = async () => {
     const CheckSharePayoutReadinessJob = require('./jobs/CheckSharePayoutReadiness');
     const PromoWalletReconciliationJob = require('./jobs/PromoWalletReconciliation');
     const UpgradePortalReconciliationJob = require('./jobs/UpgradePortalReconciliation');
-    const { executeMontlyDrawing } = require('./jobs/sweepstakesDrawing');
     const cron = require('node-cron');
+    const PurgeIdentityPhotosJob = require('./jobs/PurgeIdentityPhotos');
+
+    // ID photos go 90 days after a decision, as members are promised.
+    cron.schedule('20 3 * * *', async () => {
+      try {
+        logger.info('ID photo deletion finished', await PurgeIdentityPhotosJob.run());
+      } catch (error) {
+        logger.error('ID photo deletion failed', { error: error.message });
+      }
+      try {
+        logger.info('Business paper deletion finished', await require('./jobs/PurgeBusinessPapers').run());
+      } catch (error) {
+        logger.error('Business paper deletion failed', { error: error.message });
+      }
+    });
 
     // Phase 6 — nightly promo-wallet reconciliation at 03:00 UTC.
     cron.schedule('0 3 * * *', async () => {
@@ -545,8 +505,8 @@ const startServer = async () => {
     
     logger.info('📅 ProcessShareHolds job scheduled to run hourly');
 
-    // Schedule CompleteExpiredCampaigns job to run daily at midnight UTC
-    const completeExpiredCampaignsJob = cron.schedule('0 0 * * *', async () => {
+    // Hourly, so a campaign ends close to when its page says it will
+    const completeExpiredCampaignsJob = cron.schedule('5 * * * *', async () => {
       logger.info('⏰ Starting scheduled CompleteExpiredCampaigns job');
       try {
         const result = await CompleteExpiredCampaignsJob.run();
@@ -556,7 +516,7 @@ const startServer = async () => {
       }
     });
 
-    logger.info('📅 CompleteExpiredCampaigns job scheduled to run daily at midnight UTC');
+    logger.info('📅 CompleteExpiredCampaigns job scheduled to run hourly');
 
     // Schedule ExpireBoosts job to run hourly — deactivates expired boosts and
     // clears Campaign.is_boosted/current_boost_tier so expired campaigns stop
@@ -603,18 +563,16 @@ const startServer = async () => {
 
     logger.info('📅 CheckSharePayoutReadiness job scheduled to run daily at 04:00 UTC');
 
-    // ✅ NEW: Schedule sweepstakes drawing job to run monthly (1st of month at 2 AM UTC)
-    const sweepstakesDrawingJob = cron.schedule('0 2 1 * *', async () => {
-      logger.info('⏰ Starting scheduled sweepstakes drawing job');
+    // Partnerships that have run their full time come off the sponsor wall.
+    cron.schedule('40 3 * * *', async () => {
       try {
-        const result = await executeMontlyDrawing();
-        logger.info('✅ Sweepstakes drawing job completed', result);
+        logger.info('Finished sponsorships taken down', await require('./services/SponsorshipService').expireOld());
       } catch (error) {
-        logger.error('❌ Sweepstakes drawing job failed', { error: error.message });
+        logger.error('Taking down finished sponsorships failed', { error: error.message });
       }
     });
 
-    logger.info('📅 Sweepstakes drawing job scheduled to run monthly (1st of month at 2 AM UTC)');
+    // The monthly draw has no schedule: staff pick the winner from the admin page.
 
     // ✅ NEW: RG-08/20/21 Community challenge lifecycle tick (activate scheduled,
     // complete & award expired). Runs every 15 minutes.

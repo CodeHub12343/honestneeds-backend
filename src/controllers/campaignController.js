@@ -180,10 +180,8 @@ const CampaignController = {
         bodyFieldsCheckList: {
           has_title: 'title' in req.body,
           has_prayer_config: 'prayer_config' in req.body,
-          prayer_config_value: req.body.prayer_config,
           prayer_config_type: typeof req.body.prayer_config,
         },
-        fullReqBody: req.body,
       });
 
       // Extract body and call service
@@ -282,6 +280,7 @@ const CampaignController = {
       // Build MongoDB query filters
       const filters = {
         userId,
+        viewerId: req.user?.id || null,
         status,
         needType,
         geographicScope,
@@ -294,18 +293,6 @@ const CampaignController = {
         limit,
       };
 
-      console.log('\n📥 [Backend] Campaign LIST REQUEST RECEIVED', {
-        timestamp: new Date().toISOString(),
-        page,
-        limit,
-        skip,
-        statusFilter: status,
-        needTypeFilter: needType,
-        searchFilter: search,
-        userIdFilter: userId,
-        sortBy: sort,
-        allQueryParams: req.query,
-      })
 
       winstonLogger.info('📥 Campaign list: Request received', {
         page,
@@ -320,19 +307,6 @@ const CampaignController = {
       // Call service with filters
       const result = await CampaignService.listCampaigns(filters);
 
-      console.log('✅ [Backend] Campaign LIST RESULTS FROM SERVICE', {
-        campaignCount: result.campaigns?.length || 0,
-        total: result.total,
-        page,
-        limit,
-        campaigns: result.campaigns?.map(c => ({
-          _id: c._id,
-          title: c.title,
-          status: c.status,
-          creator_id: c.creator_id,
-          created_at: c.created_at,
-        })),
-      })
 
       winstonLogger.info('✅ Campaign list: Service returned', {
         userId,
@@ -347,15 +321,6 @@ const CampaignController = {
       const totalPages = Math.ceil(totalCount / limit);
       const hasMore = page < totalPages;
 
-      // Return with proper pagination format
-      console.log('📤 [Backend] Campaign LIST RESPONSE SENDING', {
-        statusCode: 200,
-        totalCampaigns: totalCount,
-        returnedCount: result.campaigns?.length || 0,
-        page,
-        totalPages,
-        hasMore,
-      })
 
       res.status(200).json({
         success: true,
@@ -370,12 +335,6 @@ const CampaignController = {
         },
       });
     } catch (error) {
-      console.error('❌ [Backend] Campaign LIST ERROR', {
-        error: error.message,
-        errorType: error.name,
-        query: req.query,
-        stack: error.stack,
-      })
 
       winstonLogger.error('Campaign list handler error', {
         error: error.message,
@@ -406,7 +365,7 @@ const CampaignController = {
       const userId = req.user?.id; // Optional, for view tracking
 
       // Call service to get campaign
-      const campaign = await CampaignService.getCampaign(id, userId);
+      const campaign = await CampaignService.getCampaign(id, userId, req);
 
       // Phase 5 (trust-based Share-to-Earn): attach the creator's reliability
       // score so the campaign page + share CTA can show "pays sharers reliably".
@@ -453,6 +412,16 @@ const CampaignController = {
     }
   },
 
+  /** GET /campaigns/:id/ways-to-pay — the full details, for a member who is giving */
+  async getWaysToPay(req, res, next) {
+    try {
+      res.set('Cache-Control', 'no-store');
+      res.status(200).json({ success: true, data: await CampaignService.getWaysToPay(req.params.id) });
+    } catch (error) {
+      next(error);
+    }
+  },
+
   /**
    * Update campaign
    * PUT /campaigns/:id
@@ -478,7 +447,16 @@ const CampaignController = {
       }
 
       // Call service to update campaign
-      const campaign = await CampaignService.updateCampaign(id, userId, req.body);
+      // The photo's address comes from the upload, never from the form
+      const { image_url, image_public_id, ...changes } = req.body;
+      if (req.file?.image_url) {
+        changes.image_url = req.file.image_url;
+        changes.image_public_id = req.file.image_public_id;
+      }
+      if (Object.keys(changes).length === 0) {
+        return res.status(400).json({ success: false, message: 'There was nothing to change' });
+      }
+      const campaign = await CampaignService.updateCampaign(id, userId, changes);
 
       // Return 200 with updated campaign
       res.status(200).json({
@@ -1416,39 +1394,15 @@ const CampaignController = {
       const { id } = req.params;
       const startTime = Date.now();
       
-      console.log('\n📊 [Backend] Analytics Request Started', {
-        campaignId: id,
-        timestamp: new Date().toISOString(),
-        method: req.method,
-        path: req.path,
-      });
 
       const CampaignAnalyticsService = require('../services/CampaignAnalyticsService');
 
-      // Log service call initiation
-      console.log('🔄 [Backend] Fetching analytics from service', {
-        campaignId: id,
-        service: 'CampaignAnalyticsService.getCampaignAnalytics',
-      });
 
       // Get comprehensive analytics
       const analytics = await CampaignAnalyticsService.getCampaignAnalytics(id);
 
       const elapsedTime = Date.now() - startTime;
 
-      // Log successful response preparation
-      console.log('✅ [Backend] Analytics data retrieved successfully', {
-        campaignId: id,
-        analyticsKeys: Object.keys(analytics || {}),
-        totalDonations: analytics?.totalDonations || 0,
-        totalRaised: analytics?.totalRaised || 0,
-        uniqueDonors: analytics?.uniqueDonors || 0,
-        totalShares: analytics?.totalShares || 0,
-        donationsByDatePoints: analytics?.donationsByDate?.length || 0,
-        shareChannels: Object.keys(analytics?.sharesByChannel || {}).length,
-        lastUpdated: analytics?.lastUpdated,
-        elapsedTime: `${elapsedTime}ms`,
-      });
 
       res.status(200).json({
         success: true,
@@ -1456,23 +1410,9 @@ const CampaignController = {
         data: analytics,
       });
 
-      // Log response sent
-      console.log('📤 [Backend] Analytics response sent', {
-        campaignId: id,
-        statusCode: 200,
-        responseSize: JSON.stringify(analytics || {}).length,
-        elapsedTime: `${elapsedTime}ms`,
-      });
     } catch (error) {
       const elapsedTime = Date.now() - Date.now();
 
-      console.error('❌ [Backend] Analytics request failed', {
-        campaignId: req.params.id,
-        error: error.message,
-        errorType: error.name,
-        stack: error.stack,
-        elapsedTime: `${elapsedTime}ms`,
-      });
 
       winstonLogger.error('Campaign analytics handler error', {
         error: error.message,
@@ -1481,9 +1421,6 @@ const CampaignController = {
       });
 
       if (error.message.includes('not found')) {
-        console.warn('⚠️ [Backend] Campaign not found for analytics', {
-          campaignId: req.params.id,
-        });
         return res.status(404).json({
           success: false,
           message: 'Campaign not found',
@@ -1541,6 +1478,8 @@ const CampaignController = {
         page,
         limit,
         sort,
+        status: typeof req.query.status === 'string' ? req.query.status : '',
+        search: typeof req.query.search === 'string' ? req.query.search : '',
       });
 
       winstonLogger.info('✅ getUserCampaigns: Service returned', {
@@ -1697,7 +1636,7 @@ const CampaignController = {
         {
           $match: {
             campaign_id: require('mongoose').Types.ObjectId.isValid(campaignId)
-              ? require('mongoose').Types.ObjectId(campaignId)
+              ? new (require('mongoose').Types.ObjectId)(campaignId)
               : campaignId,
             is_paid: true, // Only paid shares
           },
@@ -1769,7 +1708,7 @@ const CampaignController = {
       const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
       const recentShares = await Share.countDocuments({
         campaign_id: require('mongoose').Types.ObjectId.isValid(campaignId)
-          ? require('mongoose').Types.ObjectId(campaignId)
+          ? new (require('mongoose').Types.ObjectId)(campaignId)
           : campaignId,
         is_paid: true,
         created_at: { $gte: thirtyDaysAgo },
@@ -2027,7 +1966,7 @@ const CampaignController = {
       const leaderboard = await Share.aggregate([
         {
           $match: {
-            campaign_id: mongoose.Types.ObjectId(campaign._id),
+            campaign_id: new mongoose.Types.ObjectId(campaign._id),
             is_paid: true,
             status: statusFilter,
           },
@@ -2070,8 +2009,8 @@ const CampaignController = {
           $project: {
             _id: 0,
             supporterId: '$_id',
-            supporterName: { $ifNull: ['$supporter.name', 'Anonymous'] },
-            profileImage: { $ifNull: ['$supporter.profile_image_url', null] },
+            supporterName: { $ifNull: ['$supporter.display_name', 'Anonymous'] },
+            profileImage: { $ifNull: ['$supporter.avatar_url', null] },
             totalShares: 1,
             totalEarnings: 1,
             topPlatform: 1,
@@ -2549,7 +2488,7 @@ const CampaignController = {
       const qrStats = await QRCode.aggregate([
         {
           $match: {
-            campaign_id: new mongoose.Types.ObjectId(id),
+            campaign_id: campaign._id,
             status: 'active',
           },
         },
@@ -2601,7 +2540,7 @@ const CampaignController = {
       const weeklyStats = await QRCode.aggregate([
         {
           $match: {
-            campaign_id: new mongoose.Types.ObjectId(id),
+            campaign_id: campaign._id,
             status: 'active',
           },
         },
@@ -2624,7 +2563,7 @@ const CampaignController = {
       const monthlyStats = await QRCode.aggregate([
         {
           $match: {
-            campaign_id: new mongoose.Types.ObjectId(id),
+            campaign_id: campaign._id,
             status: 'active',
           },
         },

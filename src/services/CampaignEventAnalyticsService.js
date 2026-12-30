@@ -67,7 +67,7 @@ class CampaignEventAnalyticsService {
         is_public: false,
         metadata: {
           source: req ? 'web' : 'api',
-          ip_address: req?.ip || req?.headers?.['x-forwarded-for'] || undefined,
+          ip_address: req?.ip || undefined,
           user_agent: req?.headers?.['user-agent'] || undefined,
           context,
         },

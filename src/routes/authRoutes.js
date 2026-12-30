@@ -5,7 +5,9 @@
 
 const express = require('express');
 const authController = require('../controllers/authController');
-const { authMiddleware, optionalAuthMiddleware } = require('../middleware/authMiddleware');
+const { authMiddleware } = require('../middleware/authMiddleware');
+
+const limits = require('../middleware/accountLimits');
 
 const router = express.Router();
 
@@ -35,7 +37,7 @@ const router = express.Router();
  *   }
  * }
  */
-router.post('/register', authController.register);
+router.post('/register', limits.register, authController.register);
 
 /**
  * POST /auth/login
@@ -58,7 +60,7 @@ router.post('/register', authController.register);
  *   }
  * }
  */
-router.post('/login', authController.login);
+router.post('/login', limits.login, authController.login);
 
 /**
  * POST /auth/check-email
@@ -78,7 +80,7 @@ router.post('/login', authController.login);
  *   }
  * }
  */
-router.post('/check-email', authController.checkEmailExists);
+router.post('/check-email', limits.checkEmail, authController.checkEmailExists);
 
 /**
  * POST /auth/refresh
@@ -117,7 +119,7 @@ router.post('/refresh', authController.refreshAccessToken);
  *   "message": "If an account exists with this email, a password reset link will be sent"
  * }
  */
-router.post('/request-password-reset', authController.requestPasswordReset);
+router.post('/request-password-reset', limits.resetRequest, authController.requestPasswordReset);
 
 /**
  * GET /auth/verify-reset-token/:token
@@ -140,7 +142,7 @@ router.post('/request-password-reset', authController.requestPasswordReset);
  *   }
  * }
  */
-router.get('/verify-reset-token/:token', authController.verifyResetToken);
+router.get('/verify-reset-token/:token', limits.linkCheck, authController.verifyResetToken);
 
 /**
  * POST /auth/reset-password
@@ -158,7 +160,7 @@ router.get('/verify-reset-token/:token', authController.verifyResetToken);
  *   "message": "Password reset successfully. You can now login with your new password."
  * }
  */
-router.post('/reset-password', authController.resetPassword);
+router.post('/reset-password', limits.linkCheck, authController.resetPassword);
 
 /**
  * Protected Routes (authentication required)
@@ -232,7 +234,7 @@ router.put('/profile', authMiddleware, authController.updateProfile);
  *   "message": "Password changed successfully"
  * }
  */
-router.post('/change-password', authMiddleware, authController.changePassword);
+router.post('/change-password', authMiddleware, limits.password, authController.changePassword);
 
 /**
  * DELETE /auth/account
@@ -245,7 +247,7 @@ router.post('/change-password', authMiddleware, authController.changePassword);
  *   "message": "Account deleted successfully"
  * }
  */
-router.delete('/account', authMiddleware, authController.deleteAccount);
+router.delete('/account', authMiddleware, limits.password, authController.deleteAccount);
 
 /**
  * POST /auth/logout
@@ -258,6 +260,6 @@ router.delete('/account', authMiddleware, authController.deleteAccount);
  *   "message": "Logged out successfully"
  * }
  */
-router.post('/logout', optionalAuthMiddleware, authController.logout);
+router.post('/logout', authController.logout);
 
 module.exports = router;

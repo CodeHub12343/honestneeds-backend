@@ -6,6 +6,7 @@
  * Used for random drawing to award prizes
  */
 
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 const sweepstakesEntrySchema = new mongoose.Schema(
@@ -83,7 +84,7 @@ const sweepstakesEntrySchema = new mongoose.Schema(
     claimed_at: Date,
 
     // Fraud detection
-    ip_address: String,
+    ip_address: { type: String, set: hideAddress },
     user_agent: String,
     fraud_check_status: {
       type: String,

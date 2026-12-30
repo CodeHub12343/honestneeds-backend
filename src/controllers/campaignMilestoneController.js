@@ -120,6 +120,10 @@ const CampaignMilestoneController = {
         return res.status(403).json({ success: false, message: 'Forbidden: Only the creator can remove milestones' });
       }
 
+      if (!/^[a-f\d]{24}$/i.test(req.params.milestoneId)) {
+        return res.status(404).json({ success: false, message: 'Milestone not found' });
+      }
+
       const result = await CampaignMilestone.deleteOne({
         _id: req.params.milestoneId,
         campaign_id: campaign._id,

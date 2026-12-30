@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { easternMidnight } = require('../config/monthlyDraw');
 const Schema = mongoose.Schema;
 
 /**
@@ -83,20 +84,16 @@ const sweepstakesSchema = new Schema(
       type: Schema.Types.ObjectId,
       ref: 'User',
       default: null,
-      index: true,
     },
 
-    winnerEmail: {
-      type: String,
-      default: null,
-    },
+    // Earlier winners who didn't claim in time or couldn't have the prize
+    passedOver: [{ type: Schema.Types.ObjectId, ref: 'User' }],
 
     // Status & Metadata
     status: {
       type: String,
       enum: ['active', 'drawing', 'completed', 'claimed', 'cancelled'],
       default: 'active',
-      index: true,
     },
 
     // Number of eligible participants (snapshot at drawing time)
@@ -120,7 +117,7 @@ const sweepstakesSchema = new Schema(
 
     drawnByAdmin: {
       type: Schema.Types.ObjectId,
-      ref: 'Admin',
+      ref: 'User',
       default: null,
     },
 
@@ -133,7 +130,6 @@ const sweepstakesSchema = new Schema(
     createdAt: {
       type: Date,
       default: Date.now,
-      index: true,
     },
 
     updatedAt: {
@@ -148,7 +144,6 @@ const sweepstakesSchema = new Schema(
 );
 
 // Indexes for efficient queries
-sweepstakesSchema.index({ month: 1 });
 sweepstakesSchema.index({ status: 1 });
 sweepstakesSchema.index({ winnerId: 1 });
 sweepstakesSchema.index({ createdAt: -1 });
@@ -162,7 +157,7 @@ sweepstakesSchema.virtual('prizeAmountDollars').get(function () {
 // Method to check if drawing is open
 sweepstakesSchema.methods.isDrawingOpen = function () {
   const now = new Date();
-  return this.status === 'active' && now <= this.entryEndDate;
+  return this.status === 'active' && now >= this.entryStartDate && now <= this.entryEndDate;
 };
 
 // Method to check if winner can claim
@@ -171,25 +166,22 @@ sweepstakesSchema.methods.canWinnerClaim = function () {
   return this.status === 'completed' && this.winnerId && now <= this.claimDeadline;
 };
 
-// Static method to get current/active sweepstakes
+/**
+ * The draw to show: this month's if it has one, otherwise the last one while it is being
+ * drawn or claimed, otherwise the next one coming. `previous` is the one before, while its
+ * prize is unsettled, so a winner can still find it after the next month opens.
+ */
 sweepstakesSchema.statics.getCurrentSweepstakes = async function () {
   const now = new Date();
-  
-  // Return sweepstakes that match ONE of these conditions:
-  // 1. Active sweepstakes during entry period: status='active' AND entryEndDate >= now
-  // 2. Completed sweepstakes during claim period: status='completed' AND claimDeadline >= now
-  return this.findOne({
-    $or: [
-      {
-        status: 'active',
-        entryEndDate: { $gte: now },
-      },
-      {
-        status: 'completed',
-        claimDeadline: { $gte: now },
-      }
-    ]
-  }).sort({ createdAt: -1 });
+  const [open, last, next] = await Promise.all([
+    this.findOne({ status: 'active', entryStartDate: { $lte: now }, entryEndDate: { $gte: now } }),
+    this.findOne({
+      entryEndDate: { $lt: now },
+      $or: [{ status: { $in: ['active', 'drawing'] } }, { status: { $in: ['completed', 'claimed'] }, claimDeadline: { $gte: now } }],
+    }).sort({ month: -1 }),
+    this.findOne({ status: 'active', entryStartDate: { $gt: now } }).sort({ month: 1 }),
+  ]);
+  return { current: open || last || next, previous: open ? last : null };
 };
 
 // Static method to get sweepstakes by month
@@ -197,28 +189,32 @@ sweepstakesSchema.statics.getByMonth = async function (month) {
   return this.findOne({ month });
 };
 
-// Static method to create monthly sweepstakes (admin only)
+/** A month runs from its first to its last moment in New York, wherever the server is. */
+sweepstakesSchema.statics.datesFor = function (month) {
+  const [year, m] = month.split('-').map(Number);
+  const after = easternMidnight(year, m, 1);
+  return {
+    entryStartDate: easternMidnight(year, m - 1, 1),
+    entryEndDate: new Date(after.getTime() - 1000),
+    drawingDate: new Date(after.getTime() + 12 * 60 * 60 * 1000),
+    claimDeadline: new Date(easternMidnight(year, m, 16).getTime() - 1000),
+  };
+};
+
+/** Sets up a month, or sets it up again after it was cancelled. */
 sweepstakesSchema.statics.createMonthly = async function (month, prizeAmount) {
-  const year = month.split('-')[0];
-  const monthNum = month.split('-')[1];
-
-  const startDate = new Date(year, parseInt(monthNum) - 1, 1);
-  const endDate = new Date(year, parseInt(monthNum), 0); // Last day of month
-  const drawDate = new Date(year, parseInt(monthNum), 1); // First day of next month
-  const claimDate = new Date(year, parseInt(monthNum), 15); // Mid of next month
-
-  return this.create({
+  const [year, m] = month.split('-').map(Number);
+  const name = `${new Date(Date.UTC(year, m - 1, 15)).toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' })} ${year}`;
+  const set = {
     month,
-    title: `${startDate.toLocaleDateString('en-US', { month: 'long' })} ${year} Monthly Drawing`,
-    description: `Monthly sweepstakes drawing for all eligible users in ${startDate.toLocaleDateString('en-US', { month: 'long' })} ${year}`,
+    title: `${name} draw`,
+    description: '',
     prizeAmount,
-    prizeDescription: `$${(prizeAmount / 100).toFixed(2)} Cash Prize`,
-    entryStartDate: startDate,
-    entryEndDate: endDate,
-    drawingDate: drawDate,
-    claimDeadline: claimDate,
+    prizeDescription: `$${(prizeAmount / 100).toFixed(2)} cash prize`,
+    ...this.datesFor(month),
     status: 'active',
-  });
+  };
+  return (await this.findOneAndUpdate({ month, status: 'cancelled' }, { $set: set }, { new: true })) || this.create(set);
 };
 
 module.exports = mongoose.model('Sweepstakes', sweepstakesSchema);

@@ -192,7 +192,7 @@ class ShareGrantService {
       request_id: grant.request_id,
       reason: grant.reason,
     }, {
-      title: '🔁 Extra-share request',
+      title: 'Someone would like to share again',
       message: `A sharer asked to share "${campaign.title}" again today: "${grant.reason}"`,
       action_url: `/sharers-payouts/${campaignId}`,
       icon_emoji: '🔁',
@@ -243,14 +243,14 @@ class ShareGrantService {
       reason: note || undefined,
     }, approved
       ? {
-          title: '✅ Extra share approved',
+          title: 'You can earn from one more share today',
           message: `You can share "${title}" one more time today for a tip.`,
           action_url: `/campaigns/${grant.campaign_id}`,
           icon_emoji: '✅',
           color: 'success',
         }
       : {
-          title: '🚫 Extra share not approved',
+          title: 'You can’t earn from another share today',
           message: `The creator declined another tip-eligible share of "${title}" today${note ? `: "${note}"` : ''}. You can still share it for free.`,
           action_url: `/campaigns/${grant.campaign_id}`,
           icon_emoji: '🚫',
@@ -273,7 +273,7 @@ class ShareGrantService {
         .sort({ created_at: -1 })
         .skip(skip)
         .limit(Number(limit))
-        .populate('requester_id', 'name email avatar_url')
+        .populate('requester_id', 'display_name username avatar_url')
         .lean(),
       ShareGrant.countDocuments(query),
     ]);
@@ -319,8 +319,8 @@ class ShareGrantService {
   }
 
   static _serialize(g) {
-    const requester = g.requester_id && typeof g.requester_id === 'object' && g.requester_id.name
-      ? { id: g.requester_id._id, name: g.requester_id.name, email: g.requester_id.email, avatar_url: g.requester_id.avatar_url }
+    const requester = g.requester_id && typeof g.requester_id === 'object' && g.requester_id._id && !(g.requester_id._bsontype)
+      ? { id: g.requester_id._id, name: g.requester_id.display_name || g.requester_id.username || null, avatar_url: g.requester_id.avatar_url }
       : { id: g.requester_id };
     const campaign = g.campaign_id && typeof g.campaign_id === 'object' && g.campaign_id.title
       ? { id: g.campaign_id._id, title: g.campaign_id.title, image_url: g.campaign_id.image_url }

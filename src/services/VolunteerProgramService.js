@@ -16,7 +16,9 @@ const VolunteerOpportunity = require('../models/VolunteerOpportunity');
 const BusinessProfile = require('../models/BusinessProfile');
 const Campaign = require('../models/Campaign');
 const User = require('../models/User');
+const { findCampaignByAnyId } = require('../utils/resolveCampaign');
 const GamificationService = require('./GamificationService');
+const NotificationDispatcher = require('./NotificationDispatcher');
 const {
   VOLUNTEER_XP,
   VOLUNTEER_BADGES,
@@ -63,27 +65,42 @@ class VolunteerProgramService {
     let source = 'independent';
     let businessId = null;
 
+    const ours = 'You can’t add hours to something you run yourself';
+    let ownerId = null;
+    let title = null;
+    let campaignId = null;
     if (data.campaign_id) {
-      const campaign = await Campaign.findById(data.campaign_id).select('_id creator_id');
-      if (!campaign) throw new VolunteerProgramError('Campaign not found', 404, 'CAMPAIGN_NOT_FOUND');
+      const campaign = await findCampaignByAnyId(data.campaign_id, { select: '_id creator_id title status is_deleted', lean: true });
+      if (!campaign || campaign.is_deleted || campaign.status === 'draft') throw new VolunteerProgramError('We couldn’t find that campaign', 404, 'CAMPAIGN_NOT_FOUND');
+      if (String(campaign.creator_id) === String(userId)) throw new VolunteerProgramError(ours, 400, 'OWN_CAMPAIGN');
+      ownerId = campaign.creator_id;
+      title = campaign.title;
+      campaignId = campaign._id;
       source = 'campaign';
     } else if (data.opportunity_id) {
-      const opportunity = await VolunteerOpportunity.findById(data.opportunity_id).select('_id business_id');
-      if (!opportunity) throw new VolunteerProgramError('Opportunity not found', 404, 'OPPORTUNITY_NOT_FOUND');
+      const opportunity = await VolunteerOpportunity.findById(data.opportunity_id).select('_id business_id posted_by title');
+      if (!opportunity) throw new VolunteerProgramError('We couldn’t find that job', 404, 'OPPORTUNITY_NOT_FOUND');
+      if (String(opportunity.posted_by) === String(userId)) throw new VolunteerProgramError(ours, 400, 'OWN_OPPORTUNITY');
       source = 'opportunity';
       businessId = opportunity.business_id;
+      ownerId = opportunity.posted_by;
+      title = opportunity.title;
+    } else {
+      // Somebody has to be able to confirm the time, or it would wait forever.
+      throw new VolunteerProgramError('Choose the campaign or job you helped, so they can confirm your hours', 400, 'MISSING_SCOPE');
     }
 
     const activityDate = new Date(data.activity_date);
     if (Number.isNaN(activityDate.getTime())) {
       throw new VolunteerProgramError('Invalid activity date', 400, 'INVALID_DATE');
     }
-    if (activityDate > new Date()) {
+    // The day is sent as a date, which starts earlier in some parts of the world.
+    if (activityDate > new Date(Date.now() + 14 * 60 * 60 * 1000)) {
       throw new VolunteerProgramError('Activity date cannot be in the future', 400, 'INVALID_DATE');
     }
 
     const proofAttachments = Array.isArray(data.proof_attachments)
-      ? data.proof_attachments.slice(0, 10).map((p) => ({
+      ? data.proof_attachments.filter((p) => /^https?:\/\//i.test(p?.url || '')).slice(0, 10).map((p) => ({
           url: p.url,
           type: p.type || 'image',
           caption: p.caption || '',
@@ -94,8 +111,8 @@ class VolunteerProgramService {
       volunteer_id: userId,
       volunteer_profile_id: profile._id,
       source,
-      campaign_id: data.campaign_id || null,
-      opportunity_id: data.opportunity_id || null,
+      campaign_id: campaignId,
+      opportunity_id: campaignId ? null : data.opportunity_id,
       business_id: businessId,
       hours: data.hours,
       activity_date: activityDate,
@@ -103,6 +120,7 @@ class VolunteerProgramService {
       proof_attachments: proofAttachments,
       status: 'pending',
     });
+    this._tellOwner(log, ownerId, title);
 
     winstonLogger.info('⏱️ Volunteer hours logged', {
       volunteerId: userId.toString(),
@@ -117,6 +135,78 @@ class VolunteerProgramService {
   /**
    * List the caller's own hour logs.
    */
+  /** Someone's hours are waiting for the person they helped. */
+  static _tellOwner(log, ownerId, title) {
+    if (!ownerId) return;
+    this._name(log.volunteer_id, 'A volunteer')
+      .then((actor_name) =>
+        NotificationDispatcher.notify({
+          userId: ownerId,
+          type: 'volunteer_hours_submitted',
+          data: { actor_name, hours: log.hours, campaign_title: title, campaign_id: log.campaign_id || undefined, opportunity_id: log.opportunity_id || undefined },
+        })
+      )
+      .catch(() => {});
+  }
+
+  static async _name(userId, fallback) {
+    const user = await User.findById(userId).select('display_name username').lean();
+    return user?.display_name || user?.username || fallback;
+  }
+
+  /** Work someone finished before they had a volunteer profile still counts once they make one. */
+  static async creditPast(profile) {
+    const VolunteerOffer = require('../models/VolunteerOffer');
+    const VolunteerApplication = require('../models/VolunteerApplication');
+    const who = { volunteer_id: profile.user_id, status: 'completed' };
+    if (await VolunteerHourLog.exists({ volunteer_id: profile.user_id })) return;
+    const [offers, jobs] = await Promise.all([
+      VolunteerOffer.find({ ...who, actual_hours_completed: { $gte: 0.25 } }).lean(),
+      VolunteerApplication.find({ ...who, hours_logged: { $gte: 0.25 } }).populate('opportunity_id', 'posted_by').lean(),
+    ]);
+    const done = { volunteer_id: profile.user_id, volunteer_profile_id: profile._id, whole_job: true, status: 'verified', verified_at: new Date() };
+    const logs = [
+      ...offers.map((o) => ({
+        ...done,
+        source: 'campaign',
+        campaign_id: o.campaign_id,
+        hours: Math.min(300, o.actual_hours_completed),
+        activity_date: o.completed_at || o.updated_at,
+        description: o.title,
+        verified_by: o.creator_id,
+        verifier_role: 'creator',
+      })),
+      ...jobs.map((j) => ({
+        ...done,
+        source: 'opportunity',
+        opportunity_id: j.opportunity_id?._id,
+        business_id: j.business_id,
+        hours: Math.min(300, j.hours_logged),
+        activity_date: j.status_changed_at || j.updated_at,
+        verified_by: j.opportunity_id?.posted_by,
+        verifier_role: 'business',
+      })),
+    ];
+    if (!logs.length) return;
+    await VolunteerHourLog.insertMany(logs);
+    const hours = logs.reduce((n, l) => n + l.hours, 0);
+    await this.credit(profile._id, { hours, xp: Math.round(hours * VOLUNTEER_XP.per_verified_hour) });
+  }
+
+  /**
+   * Add hours, points and counts to a volunteer in one database step, then
+   * work out their level and badges. Two approvals at once both count.
+   */
+  static async credit(profileId, { hours = 0, xp = 0, inc = {} }) {
+    const profile = await VolunteerProfile.findByIdAndUpdate(profileId, { $inc: { total_hours: hours, xp, ...inc } }, { new: true });
+    if (!profile) return null;
+    const level = getVolunteerLevelForXp(profile.xp || 0).level;
+    profile.level = level;
+    const badges = this.evaluateBadges(profile);
+    await VolunteerProfile.updateOne({ _id: profileId }, { $set: { level }, ...(badges.length ? { $addToSet: { badges: { $each: badges } } } : {}) });
+    return profile;
+  }
+
   static async listMyHourLogs(userId, { page = 1, limit = 20, status } = {}) {
     const skip = (page - 1) * limit;
     const query = { volunteer_id: userId };
@@ -143,12 +233,9 @@ class VolunteerProgramService {
     if (!log || log.volunteer_id.toString() !== userId.toString()) {
       throw new VolunteerProgramError('Hour log not found', 404, 'LOG_NOT_FOUND');
     }
-    if (log.status !== 'pending') {
-      throw new VolunteerProgramError('Only pending logs can be cancelled', 409, 'INVALID_STATE');
-    }
-    log.status = 'cancelled';
-    await log.save();
-    return log.toObject();
+    const gone = await VolunteerHourLog.findOneAndUpdate({ _id: logId, status: 'pending' }, { $set: { status: 'cancelled' } }, { new: true }).lean();
+    if (!gone) throw new VolunteerProgramError('These hours have already been checked', 409, 'INVALID_STATE');
+    return gone;
   }
 
   /**
@@ -186,7 +273,7 @@ class VolunteerProgramService {
         .sort({ created_at: -1 })
         .skip(skip)
         .limit(limit)
-        .populate('volunteer_id', 'display_name username avatar_url email')
+        .populate('volunteer_id', 'display_name username avatar_url')
         .lean(),
       VolunteerHourLog.countDocuments(query),
     ]);
@@ -199,6 +286,9 @@ class VolunteerProgramService {
    * @returns {Promise<'creator'|'business'|'admin'>}
    */
   static async _authorizeVerifier(userId, log, isAdmin = false) {
+    if (String(log.volunteer_id) === String(userId)) {
+      throw new VolunteerProgramError('Someone else has to check your own hours', 403, 'OWN_HOURS');
+    }
     if (isAdmin) return 'admin';
 
     if (log.campaign_id) {
@@ -230,55 +320,51 @@ class VolunteerProgramService {
     const log = await VolunteerHourLog.findById(logId);
     if (!log) throw new VolunteerProgramError('Hour log not found', 404, 'LOG_NOT_FOUND');
     if (log.status !== 'pending') {
-      throw new VolunteerProgramError('Log already reviewed', 409, 'ALREADY_REVIEWED');
+      throw new VolunteerProgramError('These hours have already been checked', 409, 'ALREADY_REVIEWED');
     }
 
     const role = await this._authorizeVerifier(userId, log, isAdmin);
 
-    if (decision === 'reject') {
-      log.status = 'rejected';
-      log.verified_by = userId;
-      log.verified_at = new Date();
-      log.verifier_role = role;
-      log.decision_note = note;
-      await log.save();
-      return { log: log.toObject() };
-    }
-
-    if (decision !== 'verify') {
+    if (!['verify', 'reject'].includes(decision)) {
       throw new VolunteerProgramError('Invalid decision', 400, 'INVALID_DECISION');
     }
+    const approved = decision === 'verify';
+    const isProofOfKindness = approved && !!proof_of_kindness && log.proof_attachments.length > 0;
 
-    // Proof of kindness requires at least one proof attachment.
-    const isProofOfKindness = !!proof_of_kindness && log.proof_attachments.length > 0;
+    // Claimed in one step, so pressing Approve twice can't count twice.
+    const done = await VolunteerHourLog.findOneAndUpdate(
+      { _id: logId, status: 'pending' },
+      {
+        $set: {
+          status: approved ? 'verified' : 'rejected',
+          verified_by: userId,
+          verified_at: new Date(),
+          verifier_role: role,
+          decision_note: note ? String(note).slice(0, 1000) : null,
+          proof_of_kindness: isProofOfKindness,
+        },
+      },
+      { new: true }
+    ).lean();
+    if (!done) throw new VolunteerProgramError('These hours have already been checked', 409, 'ALREADY_REVIEWED');
 
-    log.status = 'verified';
-    log.verified_by = userId;
-    log.verified_at = new Date();
-    log.verifier_role = role;
-    log.decision_note = note;
-    log.proof_of_kindness = isProofOfKindness;
-    await log.save();
+    const place = done.campaign_id
+      ? await Campaign.findById(done.campaign_id).select('title').lean()
+      : done.opportunity_id && (await VolunteerOpportunity.findById(done.opportunity_id).select('title').lean());
+    NotificationDispatcher.notify({
+      userId: done.volunteer_id,
+      type: approved ? 'volunteer_hours_verified' : 'volunteer_hours_rejected',
+      data: { hours: done.hours, campaign_title: place?.title, reason: approved ? undefined : done.decision_note || undefined },
+    });
+    if (!approved) return { log: done };
 
-    const profile = await VolunteerProfile.findById(log.volunteer_profile_id);
-    if (!profile) {
-      throw new VolunteerProgramError('Volunteer profile not found', 404, 'NO_VOLUNTEER_PROFILE');
-    }
+    const profile = await this.credit(done.volunteer_profile_id, {
+      hours: done.hours,
+      xp: Math.round(done.hours * VOLUNTEER_XP.per_verified_hour) + (isProofOfKindness ? VOLUNTEER_XP.proof_of_kindness_verified : 0),
+      inc: isProofOfKindness ? { proof_of_kindness_count: 1 } : {},
+    });
+    if (!profile) return { log: done };
 
-    // Apply verified hours to the profile totals + XP.
-    profile.total_hours += log.hours;
-    let xpAward = Math.round(log.hours * VOLUNTEER_XP.per_verified_hour);
-
-    if (isProofOfKindness) {
-      profile.proof_of_kindness_count += 1;
-      xpAward += VOLUNTEER_XP.proof_of_kindness_verified;
-    }
-
-    this._addXp(profile, xpAward);
-    this.evaluateBadges(profile);
-    await profile.save();
-
-    // Best-effort platform gamification XP for the verified hours.
     GamificationService.awardForAction(log.volunteer_id, 'volunteer', { hours: log.hours }).catch(() => {});
 
     winstonLogger.info('✅ Volunteer hours verified', {
@@ -290,7 +376,7 @@ class VolunteerProgramService {
     });
 
     return {
-      log: log.toObject(),
+      log: done,
       volunteer: {
         total_hours: profile.total_hours,
         xp: profile.xp,
@@ -309,12 +395,6 @@ class VolunteerProgramService {
    * Add volunteer XP to a profile doc in memory and recompute level.
    * @private
    */
-  static _addXp(profile, amount) {
-    if (!amount || amount <= 0) return;
-    profile.xp = (profile.xp || 0) + amount;
-    profile.level = getVolunteerLevelForXp(profile.xp).level;
-  }
-
   /**
    * Evaluate and grant all stat-derived volunteer badges. Mutates `profile` in
    * memory (no save here).
@@ -397,12 +477,18 @@ class VolunteerProgramService {
    * @param {string} userId - the volunteer
    * @param {Object} data - { referrer_id, campaign_id, business_id, message }
    */
+  static _tell(userId, actorId, type, extra = {}) {
+    this._name(actorId, 'Someone')
+      .then((actor_name) => NotificationDispatcher.notify({ userId, type, data: { actor_name, ...extra } }))
+      .catch(() => {});
+  }
+
   static async requestReference(userId, data = {}) {
     const profile = await this._requireProfile(userId);
 
     const referrer = await User.findById(data.referrer_id).select('_id role display_name deleted_at');
     if (!referrer || referrer.deleted_at) {
-      throw new VolunteerProgramError('Referrer not found', 404, 'REFERRER_NOT_FOUND');
+      throw new VolunteerProgramError('We couldn’t find that person', 404, 'REFERRER_NOT_FOUND');
     }
     if (referrer._id.toString() === userId.toString()) {
       throw new VolunteerProgramError('You cannot request a reference from yourself', 400, 'SELF_REFERENCE');
@@ -418,7 +504,7 @@ class VolunteerProgramService {
       status: 'requested',
     });
     if (existing) {
-      throw new VolunteerProgramError('You already have a pending request to this referrer', 409, 'DUPLICATE_REQUEST');
+      throw new VolunteerProgramError('You’ve already asked them. They haven’t answered yet.', 409, 'DUPLICATE_REQUEST');
     }
 
     const letter = await VolunteerReferenceLetter.create({
@@ -432,6 +518,7 @@ class VolunteerProgramService {
       request_message: data.message || '',
       status: 'requested',
     });
+    this._tell(data.referrer_id, userId, 'volunteer_reference_requested');
 
     return letter.toObject();
   }
@@ -443,38 +530,20 @@ class VolunteerProgramService {
    *   referrer_title, business_id, campaign_id, isAdmin }
    */
   static async issueReference(userId, data = {}) {
-    let letter;
-    if (data.letter_id) {
-      letter = await VolunteerReferenceLetter.findById(data.letter_id);
-      if (!letter) throw new VolunteerProgramError('Reference request not found', 404, 'REFERENCE_NOT_FOUND');
-      if (!data.isAdmin && letter.referrer_id.toString() !== userId.toString()) {
-        throw new VolunteerProgramError('Not your reference request', 403, 'FORBIDDEN');
-      }
-      if (letter.status !== 'requested') {
-        throw new VolunteerProgramError('Reference already resolved', 409, 'ALREADY_RESOLVED');
-      }
-    } else {
-      // Direct issue without a prior request.
-      if (!data.volunteer_id) {
-        throw new VolunteerProgramError('volunteer_id is required', 400, 'MISSING_VOLUNTEER');
-      }
-      const profile = await VolunteerProfile.findByUserId(data.volunteer_id);
-      if (!profile) throw new VolunteerProgramError('Volunteer profile not found', 404, 'NO_VOLUNTEER_PROFILE');
-      const referrer = await User.findById(userId).select('display_name');
-      letter = new VolunteerReferenceLetter({
-        volunteer_id: data.volunteer_id,
-        volunteer_profile_id: profile._id,
-        referrer_id: userId,
-        referrer_role: data.isAdmin ? 'admin' : data.business_id ? 'business' : 'creator',
-        referrer_name: referrer?.display_name || '',
-        business_id: data.business_id || null,
-        campaign_id: data.campaign_id || null,
-        status: 'requested',
-      });
+    // A letter always answers a request, so nobody can write (or be given)
+    // references that weren't asked for.
+    if (!data.letter_id) throw new VolunteerProgramError('Choose the request you’re answering', 400, 'MISSING_REQUEST');
+    const letter = await VolunteerReferenceLetter.findById(data.letter_id);
+    if (!letter) throw new VolunteerProgramError('We couldn’t find that request', 404, 'REFERENCE_NOT_FOUND');
+    if (letter.referrer_id.toString() !== userId.toString()) {
+      throw new VolunteerProgramError('That request was sent to someone else', 403, 'FORBIDDEN');
+    }
+    if (letter.status !== 'requested') {
+      throw new VolunteerProgramError('You’ve already answered this request', 409, 'ALREADY_RESOLVED');
     }
 
     if (!data.body || data.body.trim().length < 20) {
-      throw new VolunteerProgramError('Reference body must be at least 20 characters', 400, 'BODY_TOO_SHORT');
+      throw new VolunteerProgramError('Write at least 20 characters', 400, 'BODY_TOO_SHORT');
     }
 
     const profile = await VolunteerProfile.findById(letter.volunteer_profile_id);
@@ -490,14 +559,13 @@ class VolunteerProgramService {
       rating: profile?.rating || 0,
       proof_of_kindness_count: profile?.proof_of_kindness_count || 0,
     };
+    await letter.validate();
+    const claimed = await VolunteerReferenceLetter.updateOne({ _id: letter._id, status: 'requested' }, { $set: { status: 'issued' } });
+    if (!claimed.modifiedCount) throw new VolunteerProgramError('You’ve already answered this request', 409, 'ALREADY_RESOLVED');
     await letter.save();
 
-    // Reward the volunteer with a small XP bump for an issued reference.
-    if (profile) {
-      this._addXp(profile, VOLUNTEER_XP.reference_letter_received);
-      this.evaluateBadges(profile);
-      await profile.save();
-    }
+    if (profile) await this.credit(profile._id, { xp: VOLUNTEER_XP.reference_letter_received });
+    this._tell(letter.volunteer_id, userId, 'volunteer_reference_issued');
 
     return letter.toObject();
   }
@@ -512,11 +580,12 @@ class VolunteerProgramService {
       throw new VolunteerProgramError('Not your reference request', 403, 'FORBIDDEN');
     }
     if (letter.status !== 'requested') {
-      throw new VolunteerProgramError('Reference already resolved', 409, 'ALREADY_RESOLVED');
+      throw new VolunteerProgramError('You’ve already answered this request', 409, 'ALREADY_RESOLVED');
     }
     letter.status = 'declined';
-    letter.decline_reason = reason;
+    letter.decline_reason = reason ? String(reason).slice(0, 500) : null;
     await letter.save();
+    this._tell(letter.volunteer_id, userId, 'volunteer_reference_declined', { reason: letter.decline_reason || undefined });
     return letter.toObject();
   }
 

@@ -134,25 +134,10 @@ const generateToken = (userId, roles = ['user'], expiresIn = JWT_EXPIRY) => {
     iat: Math.floor(Date.now() / 1000),
   };
 
-  logger.info('🔑 JWT: Generating access token', {
-    userId,
-    roles,
-    expiresIn,
-    payload,
-  });
-
   try {
     const token = jwt.sign(payload, privateKey, {
       algorithm: ALGORITHM,
       expiresIn,
-    });
-
-    logger.info('✅ JWT: Access token generated successfully', {
-      userId,
-      roles,
-      expiresIn,
-      tokenLength: token.length,
-      tokenPreview: token.substring(0, 50) + '...',
     });
 
     return token;
@@ -207,13 +192,6 @@ const generateRefreshToken = (userId) => {
  * @throws {Error} If token is invalid or expired
  */
 const verifyToken = (token) => {
-  logger.info('🔍 JWT: Verifying token', {
-    tokenProvided: !!token,
-    tokenLength: token ? token.length : 0,
-    tokenPreview: token ? token.substring(0, 50) + '...' : 'none',
-    publicKeyPresent: !!publicKey,
-  });
-
   if (!token) {
     logger.error('🔴 JWT: Token is missing');
     const error = new Error('Token is required');
@@ -227,21 +205,8 @@ const verifyToken = (token) => {
   }
 
   try {
-    logger.info('🔐 JWT: About to verify token signature', {
-      algorithm: ALGORITHM,
-    });
-
     const decoded = jwt.verify(token, publicKey, {
       algorithms: [ALGORITHM],
-    });
-
-    logger.info('✅ JWT: Token verified successfully', {
-      userId: decoded.userId,
-      roles: decoded.roles,
-      type: decoded.type,
-      iat: decoded.iat,
-      exp: decoded.exp,
-      decodedKeys: Object.keys(decoded),
     });
 
     const result = {
@@ -251,10 +216,6 @@ const verifyToken = (token) => {
       iat: decoded.iat,
       exp: decoded.exp,
     };
-
-    logger.debug('📦 JWT: Returning decoded token', {
-      result,
-    });
 
     return result;
   } catch (error) {

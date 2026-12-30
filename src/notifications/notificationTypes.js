@@ -40,6 +40,10 @@ const money = (data) => {
   return `$${(cents / 100).toFixed(2)}`;
 };
 
+/** A date as people in the US write it, such as "January 15". */
+const dayOf = (at) =>
+  at ? new Date(at).toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'America/New_York' }) : '';
+
 const campaignName = (data) =>
   data.campaign_title || data.campaignTitle || data.title || 'your campaign';
 
@@ -98,7 +102,7 @@ const REGISTRY = {
     color: 'success',
     defaultChannels: IN_APP_PUSH,
     prefPath: 'prayer_notifications.prayer_approved',
-    title: () => 'Your prayer was approved',
+    title: () => 'Your prayer is on the page',
     message: (d) => `Your prayer for ${campaignName(d)} is now visible.`,
     actionUrl: campaignUrl,
   },
@@ -108,8 +112,8 @@ const REGISTRY = {
     color: 'warning',
     defaultChannels: IN_APP_ONLY,
     prefPath: 'prayer_notifications.prayer_rejected',
-    title: () => 'Your prayer was not approved',
-    message: (d) => d.reason || 'Your prayer did not meet our community guidelines.',
+    title: () => 'Your prayer won’t be shown',
+    message: (d) => (d.reason ? `The organizer of ${campaignName(d)} said: ${d.reason}` : `The organizer of ${campaignName(d)} chose not to show it.`),
     actionUrl: campaignUrl,
   },
   prayer_flagged: {
@@ -118,9 +122,9 @@ const REGISTRY = {
     color: 'warning',
     defaultChannels: IN_APP_ONLY,
     prefPath: 'prayer_notifications.prayer_flagged',
-    title: () => 'A prayer was flagged',
-    message: (d) => d.reason || 'A prayer was flagged for review.',
-    actionUrl: campaignUrl,
+    title: () => 'A prayer needs you to look at it',
+    message: (d) => `Several people reported a prayer on ${campaignName(d)}. It’s hidden until you decide.`,
+    actionUrl: () => '/moderation/prayers',
   },
   prayer_milestone: {
     category: 'prayer',
@@ -130,7 +134,7 @@ const REGISTRY = {
     prefPath: 'prayer_notifications.prayer_milestone',
     title: () => 'Prayer milestone reached',
     message: (d) =>
-      `${campaignName(d)} reached ${d.milestone || 'a new'} prayers. Thank you!`,
+      `${campaignName(d)} reached its goal of ${d.milestone} prayers.`,
     actionUrl: campaignUrl,
   },
 
@@ -176,8 +180,8 @@ const REGISTRY = {
     color: 'success',
     defaultChannels: ALL,
     prefPath: 'campaign_notifications.goal_reached',
-    title: () => 'Goal reached! 🎉',
-    message: (d) => `${campaignName(d)} reached its fundraising goal. Amazing!`,
+    title: () => 'You reached your goal',
+    message: (d) => `${campaignName(d)} reached its fundraising goal.`,
     actionUrl: campaignUrl,
   },
   milestone_reached: {
@@ -195,31 +199,75 @@ const REGISTRY = {
   // ── Donations ───────────────────────────────────────────────────────────
   donation_received: {
     category: 'donations',
-    icon_emoji: '💖',
     color: 'success',
     defaultChannels: ALL,
     prefPath: 'campaign_notifications.donation_received',
-    title: () => 'You received a donation',
+    title: () => 'A gift now counts toward your total',
     message: (d) => {
       const amt = money(d);
-      return amt
-        ? `${actor(d)} donated ${amt} to ${campaignName(d)}.`
-        : `${actor(d)} donated to ${campaignName(d)}.`;
+      return `We confirmed ${amt || 'a gift'} from ${actor(d)} to ${campaignName(d)}.`;
     },
     actionUrl: campaignUrl,
   },
+  donation_to_confirm: {
+    category: 'donations',
+    icon_emoji: '⏳',
+    color: 'warning',
+    defaultChannels: ALL,
+    prefPath: 'campaign_notifications.donation_received',
+    title: () => 'A gift is waiting for you to confirm',
+    message: (d) =>
+      `Someone says they sent ${money(d) || 'a gift'} to ${campaignName(d)}. Check it arrived, then confirm it so it counts.`,
+    actionUrl: () => '/dashboard',
+  },
+  donation_rejected: {
+    category: 'donations',
+    color: 'warning',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'Your gift wasn’t confirmed',
+    message: (d) =>
+      `The owner of ${campaignName(d)} says your ${money(d) || ''} gift didn’t arrive.${d.reason ? ` They said: “${d.reason}”` : ''}`.replace('  ', ' '),
+    actionUrl: () => '/donations',
+  },
+  refund_requested: {
+    category: 'donations',
+    color: 'warning',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'Someone asked for their gift back',
+    message: (d) => `Someone would like their ${money(d) || ''} gift to ${campaignName(d)} back.${d.reason ? ` They said: “${d.reason}”` : ''}`.replace('  ', ' '),
+    actionUrl: () => '/dashboard',
+  },
+  refund_approved: {
+    category: 'donations',
+    color: 'info',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'Your gift is being given back',
+    message: (d) =>
+      `The owner of ${campaignName(d)} is giving back your ${money(d) || ''} gift. They send it to you directly, the way you sent it.${d.reason ? ` They said: “${d.reason}”` : ''}`.replace('  ', ' '),
+    actionUrl: () => '/donations',
+  },
+  refund_declined: {
+    category: 'donations',
+    color: 'warning',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'Your refund request was declined',
+    message: (d) =>
+      `The owner of ${campaignName(d)} declined to give back your ${money(d) || ''} gift.${d.reason ? ` They said: “${d.reason}”` : ''}`.replace('  ', ' '),
+    actionUrl: () => '/donations',
+  },
   donation_made: {
     category: 'donations',
-    icon_emoji: '🧾',
     color: 'info',
     defaultChannels: ['in_app', 'email'],
     prefPath: null, // transactional receipt
-    title: () => 'Thank you for your donation',
+    title: () => 'Your gift arrived',
     message: (d) => {
       const amt = money(d);
-      return amt
-        ? `Your ${amt} donation to ${campaignName(d)} was successful.`
-        : `Your donation to ${campaignName(d)} was successful.`;
+      return `Your ${amt ? `${amt} ` : ''}gift to ${campaignName(d)} was received. Thank you.`;
     },
     actionUrl: campaignUrl,
   },
@@ -240,6 +288,16 @@ const REGISTRY = {
     },
     actionUrl: campaignUrl,
   },
+  sponsorship_paid: {
+    category: 'donations',
+    icon_emoji: '🤝',
+    color: 'success',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'Thank you for sponsoring',
+    message: (d) => `We have your ${money(d) || ''} sponsorship. Tell us what to put on your plaque.`.replace('  ', ' '),
+    actionUrl: (d) => (d.sponsorship_id ? `/sponsorships/onboard/${d.sponsorship_id}` : '/sponsorships'),
+  },
   sponsorship_approved: {
     category: 'donations',
     icon_emoji: '✅',
@@ -251,6 +309,35 @@ const REGISTRY = {
     actionUrl: campaignUrl,
   },
 
+  // ── Community posts and videos ──────────────────────────────────────────
+  post_comment_received: {
+    category: 'community',
+    color: 'info',
+    defaultChannels: IN_APP_PUSH,
+    prefPath: null,
+    title: () => 'New comment on your post',
+    message: (d) => `${actor(d)} wrote: “${d.preview || ''}”`,
+    actionUrl: () => '/community',
+  },
+  video_published: {
+    category: 'community',
+    color: 'success',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'Your video is live',
+    message: (d) => `We checked “${d.video_title || 'your video'}”, and people can now watch it.`,
+    actionUrl: (d) => (d.video_id ? `/videos/${d.video_id}` : '/videos'),
+  },
+  video_rejected: {
+    category: 'community',
+    color: 'warning',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'We couldn’t publish your video',
+    message: (d) => `“${d.video_title || 'Your video'}” wasn’t published.${d.reason ? ` The reason: ${d.reason}` : ''}`,
+    actionUrl: (d) => (d.video_id ? `/videos/${d.video_id}` : '/videos'),
+  },
+
   // ── Volunteer ───────────────────────────────────────────────────────────
   volunteer_hours_verified: {
     category: 'volunteer',
@@ -258,10 +345,89 @@ const REGISTRY = {
     color: 'success',
     defaultChannels: IN_APP_PUSH,
     prefPath: null,
-    title: () => 'Volunteer hours verified',
+    title: () => 'Your hours were approved',
     message: (d) =>
-      `${d.hours || 'Your'} volunteer hours for ${campaignName(d)} were verified.`,
-    actionUrl: (d) => (d.campaign_id ? campaignUrl(d) : '/volunteer'),
+      `${d.hours ? `${d.hours} ${Number(d.hours) === 1 ? 'hour' : 'hours'}` : 'Your time'}${d.campaign_title ? ` for ${d.campaign_title}` : ''} now ${Number(d.hours) === 1 ? 'counts' : 'count'} toward your level.`,
+    actionUrl: () => '/volunteers/hours',
+  },
+  volunteer_hours_rejected: {
+    category: 'volunteer',
+    color: 'warning',
+    defaultChannels: IN_APP_PUSH,
+    prefPath: null,
+    title: () => 'Your hours were turned down',
+    message: (d) =>
+      `The time you added${d.campaign_title ? ` for ${d.campaign_title}` : ''} wasn’t approved.${d.reason ? ` They said: “${d.reason}”` : ''}`,
+    actionUrl: () => '/volunteers/hours',
+  },
+  volunteer_hours_submitted: {
+    category: 'volunteer',
+    color: 'info',
+    defaultChannels: IN_APP_PUSH,
+    prefPath: null,
+    title: () => 'Volunteer hours to approve',
+    message: (d) =>
+      `${actor(d)} says they gave ${d.hours} ${Number(d.hours) === 1 ? 'hour' : 'hours'} to ${campaignName(d)}. Check it and approve it.`,
+    actionUrl: (d) =>
+      d.opportunity_id
+        ? `/volunteers/verify?opportunity_id=${d.opportunity_id}`
+        : d.campaign_id
+          ? `/volunteers/verify?campaign_id=${d.campaign_id}`
+          : '/volunteers/verify',
+  },
+  volunteer_reference_requested: {
+    category: 'volunteer',
+    color: 'info',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'Someone asked you for a reference',
+    message: (d) => `${actor(d)} helped you, and would like you to write a letter about it.`,
+    actionUrl: () => '/volunteers/references',
+  },
+  volunteer_reference_issued: {
+    category: 'volunteer',
+    color: 'success',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'Your reference is ready',
+    message: (d) => `${actor(d)} wrote you a reference letter.`,
+    actionUrl: () => '/volunteers/references',
+  },
+  volunteer_reference_declined: {
+    category: 'volunteer',
+    color: 'warning',
+    defaultChannels: IN_APP_ONLY,
+    prefPath: null,
+    title: () => 'Your reference request was declined',
+    message: (d) => `${actor(d)} can’t write you a letter right now.${d.reason ? ` They said: “${d.reason}”` : ''}`,
+    actionUrl: () => '/volunteers/references',
+  },
+  volunteer_offer_accepted: {
+    category: 'volunteer',
+    color: 'success',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'Your offer of help was accepted',
+    message: (d) => `${campaignName(d)} would like your help with “${d.offer_title || 'your offer'}”.`,
+    actionUrl: campaignUrl,
+  },
+  volunteer_offer_declined: {
+    category: 'volunteer',
+    color: 'warning',
+    defaultChannels: IN_APP_ONLY,
+    prefPath: null,
+    title: () => 'Your offer of help was declined',
+    message: (d) => `${campaignName(d)} doesn’t need this right now.${d.reason ? ` They said: “${d.reason}”` : ''}`,
+    actionUrl: campaignUrl,
+  },
+  volunteer_offer_completed: {
+    category: 'volunteer',
+    color: 'success',
+    defaultChannels: IN_APP_PUSH,
+    prefPath: null,
+    title: () => 'An offer of help is finished',
+    message: (d) => `“${d.offer_title || 'Help'}” for ${campaignName(d)} is marked as done.`,
+    actionUrl: campaignUrl,
   },
   volunteer_badge_earned: {
     category: 'volunteer',
@@ -271,7 +437,7 @@ const REGISTRY = {
     prefPath: null,
     title: () => 'You earned a volunteer badge',
     message: (d) => `You earned the "${d.badge_name || 'Volunteer'}" badge.`,
-    actionUrl: () => '/volunteer',
+    actionUrl: () => '/volunteers',
   },
   volunteer_request: {
     category: 'volunteer',
@@ -279,7 +445,7 @@ const REGISTRY = {
     color: 'info',
     defaultChannels: ALL,
     prefPath: null,
-    title: () => 'New volunteer request',
+    title: () => 'Someone offered to help',
     message: (d) => `${actor(d)} offered to help with ${campaignName(d)}.`,
     actionUrl: campaignUrl,
   },
@@ -291,7 +457,7 @@ const REGISTRY = {
     color: 'info',
     defaultChannels: ALL,
     prefPath: null,
-    title: () => 'New assignment invitation',
+    title: () => 'You’re invited to help',
     message: (d) =>
       `${actor(d)} invited you to help with "${d.role_title || 'an assignment'}" on ${campaignName(d)}.`,
     actionUrl: () => '/volunteers/invites',
@@ -324,10 +490,10 @@ const REGISTRY = {
     color: 'success',
     defaultChannels: ALL,
     prefPath: null,
-    title: () => 'Assignment completed',
+    title: () => 'A volunteer finished a job',
     message: (d) =>
-      `${actor(d)} completed "${d.role_title || 'an assignment'}"${d.hours ? ` and logged ${d.hours}h` : ''} on ${campaignName(d)}.`,
-    actionUrl: campaignUrl,
+      `${actor(d)} completed "${d.role_title || 'an assignment'}"${d.hours ? ` in ${d.hours} ${Number(d.hours) === 1 ? 'hour' : 'hours'}` : ''} for ${campaignName(d)}. Approve the time and leave a review.`,
+    actionUrl: (d) => (d.campaign_id ? `/volunteers/verify?campaign_id=${d.campaign_id}` : '/volunteers/sent'),
   },
   volunteer_assignment_reviewed: {
     category: 'volunteer',
@@ -342,13 +508,43 @@ const REGISTRY = {
   },
 
   // ── Hope Responder ("Need Now") ─────────────────────────────────────────
+  hope_responder_call: {
+    category: 'volunteer',
+    color: 'warning',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: (d) => (d.urgency === 'critical' ? 'Someone near you needs help right now' : 'Someone near you needs help'),
+    message: (d) => `“${d.request_title || 'A call for help'}”${d.city ? ` in ${d.city}` : ''}. Can you go?`,
+    actionUrl: () => '/hope-responders',
+  },
+  hope_responder_withdrew: {
+    category: 'volunteer',
+    color: 'warning',
+    defaultChannels: IN_APP_PUSH,
+    prefPath: null,
+    title: () => 'A responder can’t come',
+    message: (d) => `${actor(d)} pulled out of “${d.request_title || 'your request'}”. We’re still showing it to other people nearby.`,
+    actionUrl: () => '/hope-responders',
+  },
+  hope_responder_closed: {
+    category: 'volunteer',
+    color: 'info',
+    defaultChannels: IN_APP_PUSH,
+    prefPath: null,
+    title: (d) => (d.status === 'resolved' ? 'They got the help they needed' : 'A call for help was cancelled'),
+    message: (d) =>
+      d.status === 'resolved'
+        ? `“${d.request_title || 'The call'}” is sorted. Thank you for answering.`
+        : `“${d.request_title || 'The call'}” was cancelled, so you don’t need to go.`,
+    actionUrl: () => '/hope-responders',
+  },
   hope_responder_accepted: {
     category: 'volunteer',
     icon_emoji: '🤝',
     color: 'success',
     defaultChannels: IN_APP_PUSH,
     prefPath: null,
-    title: () => 'A responder is on the way',
+    title: () => 'Someone is coming to help',
     message: (d) => `${actor(d)} accepted your "${d.request_title || 'Need Now'}" request and can help.`,
     actionUrl: () => '/hope-responders',
   },
@@ -418,7 +614,7 @@ const REGISTRY = {
     prefPath: null,
     title: () => 'Opportunity completed',
     message: (d) =>
-      `Your work on "${d.opportunity_title || 'an opportunity'}" was marked complete${d.hours ? ` — ${d.hours}h logged` : ''}. Thank you!`,
+      `Your work on "${d.opportunity_title || 'an opportunity'}" was marked as done${d.hours ? `, with ${d.hours} ${Number(d.hours) === 1 ? 'hour' : 'hours'} of your time` : ''}. Thank you.`,
     actionUrl: (d) =>
       d.opportunity_id ? `/opportunities/${d.opportunity_id}` : '/opportunities',
   },
@@ -435,6 +631,57 @@ const REGISTRY = {
       d.opportunity_id ? `/business/opportunities/${d.opportunity_id}/applications` : '/business/dashboard',
   },
 
+  business_verified: {
+    category: 'business',
+    icon_emoji: '✅',
+    color: 'success',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'Your business is verified',
+    message: (d) => `We’ve checked your papers. A verified mark now shows on ${d.business_name || 'your business page'}.`,
+    actionUrl: () => '/business/dashboard',
+  },
+  business_papers_needed: {
+    category: 'business',
+    icon_emoji: '📄',
+    color: 'warning',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'We need a little more about your business',
+    message: (d) => d.reason || 'Please send us one more paper.',
+    actionUrl: () => '/business/dashboard?tab=verify',
+  },
+  business_not_verified: {
+    category: 'business',
+    icon_emoji: '📄',
+    color: 'warning',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'We couldn’t verify your business',
+    message: (d) => `${d.reason ? `${d.reason.replace(/[.\s]+$/, '')}. ` : ''}You can send your papers again.`,
+    actionUrl: () => '/business/dashboard?tab=verify',
+  },
+  business_suspended: {
+    category: 'business',
+    icon_emoji: '🚫',
+    color: 'danger',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'Your business page is switched off',
+    message: (d) => d.reason || 'Our team has switched it off. Ask us if you’d like to know why.',
+    actionUrl: () => '/business/dashboard',
+  },
+  business_restored: {
+    category: 'business',
+    icon_emoji: '✅',
+    color: 'success',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'Your business page is back',
+    message: (d) => `${d.business_name || 'Your business'} is no longer switched off.`,
+    actionUrl: () => '/business/dashboard',
+  },
+
   // ── Business giveaways (BU-07) ──────────────────────────────────────────
   giveaway_entry_received: {
     category: 'business',
@@ -442,10 +689,19 @@ const REGISTRY = {
     color: 'info',
     defaultChannels: IN_APP_ONLY,
     prefPath: null,
-    title: () => 'New giveaway entry',
-    message: (d) =>
-      `${actor(d)} entered your giveaway "${d.giveaway_title || 'a giveaway'}".`,
-    actionUrl: () => '/business/dashboard',
+    title: () => 'People are entering your giveaway',
+    message: (d) => `${Number(d.entries) > 1 ? `${d.entries} people have` : 'Someone has'} entered “${d.giveaway_title || 'your giveaway'}”.`,
+    actionUrl: (d) => (d.giveaway_id ? `/business/giveaways/${d.giveaway_id}/winners` : '/business/dashboard?tab=giveaways'),
+  },
+  giveaway_cancelled: {
+    category: 'business',
+    icon_emoji: '🎟️',
+    color: 'warning',
+    defaultChannels: IN_APP_ONLY,
+    prefPath: null,
+    title: () => 'A giveaway you entered was called off',
+    message: (d) => `${d.business_name || 'The business'} cancelled “${d.giveaway_title || 'a giveaway'}”, so nobody won.`,
+    actionUrl: () => '/giveaways',
   },
   giveaway_won: {
     category: 'business',
@@ -453,9 +709,9 @@ const REGISTRY = {
     color: 'success',
     defaultChannels: ALL,
     prefPath: null,
-    title: () => 'You won a giveaway! 🎉',
+    title: () => 'You won a giveaway',
     message: (d) =>
-      `You won "${d.giveaway_title || 'a giveaway'}"${d.business_name ? ` from ${d.business_name}` : ''}. Claim your prize!`,
+      `You won "${d.giveaway_title || 'a giveaway'}"${d.business_name ? ` from ${d.business_name}` : ''}. Claim it${d.claim_by ? ` by ${dayOf(d.claim_by)}` : ''}.`,
     actionUrl: () => '/giveaways/wins',
   },
   giveaway_claimed: {
@@ -476,9 +732,9 @@ const REGISTRY = {
     color: 'success',
     defaultChannels: ['in_app', 'email'],
     prefPath: null,
-    title: () => 'Your prize is on its way',
+    title: (d) => (d.fulfilment_state === 'shipped' ? 'Your prize is on its way' : 'News about your prize'),
     message: (d) =>
-      `${d.business_name || 'The business'} marked your prize for "${d.giveaway_title || 'a giveaway'}" as ${d.fulfilment_state || 'fulfilled'}.${d.tracking_reference ? ` Ref: ${d.tracking_reference}` : ''}`,
+      `${d.business_name || 'The business'} ${{ shipped: 'has sent', redeemed: 'says you’ve used' }[d.fulfilment_state] || 'says you now have'} your prize, “${d.giveaway_title || 'a giveaway'}”.${d.tracking_reference ? ` ${d.fulfilment_state === 'shipped' ? 'Tracking number' : 'Code'}: ${d.tracking_reference}` : ''}`,
     actionUrl: () => '/giveaways/wins',
   },
 
@@ -518,7 +774,7 @@ const REGISTRY = {
         ? `You earned ${amt} for sharing ${campaignName(d)}.`
         : `You earned a reward for sharing ${campaignName(d)}.`;
     },
-    actionUrl: () => '/rewards',
+    actionUrl: () => '/wallet',
   },
   share_reward_approved: {
     category: 'shares',
@@ -532,6 +788,16 @@ const REGISTRY = {
       return amt ? `Your share reward of ${amt} was approved.` : 'Your share reward was approved.';
     },
     actionUrl: () => '/rewards',
+  },
+  share_reward_withdrawn: {
+    category: 'shares',
+    color: 'warning',
+    defaultChannels: ['in_app', 'email'],
+    prefPath: null,
+    title: () => 'A sharing reward was taken back',
+    message: (d) =>
+      `The gift behind your ${money(d) || ''} reward for ${campaignName(d)} was returned, so the reward was taken back too.`.replace('  ', ' '),
+    actionUrl: () => '/wallet',
   },
   share_reward_rejected: {
     category: 'shares',
@@ -556,7 +822,7 @@ const REGISTRY = {
       const amt = money(d);
       return amt ? `Your payout request for ${amt} was received.` : 'Your payout request was received.';
     },
-    actionUrl: () => '/sharers-payouts',
+    actionUrl: () => '/wallet',
   },
   payout_sent: {
     category: 'payouts',
@@ -569,7 +835,7 @@ const REGISTRY = {
       const amt = money(d);
       return amt ? `A payout of ${amt} is on its way to you.` : 'Your payout has been sent.';
     },
-    actionUrl: () => '/sharers-payouts',
+    actionUrl: () => '/wallet',
   },
   payout_received: {
     category: 'payouts',
@@ -582,7 +848,7 @@ const REGISTRY = {
       const amt = money(d);
       return amt ? `A sharer confirmed receiving their ${amt} payment.` : 'A payout was confirmed as received.';
     },
-    actionUrl: () => '/sharers-payouts',
+    actionUrl: () => '/wallet',
   },
   payout_reminder: {
     category: 'payouts',
@@ -592,7 +858,7 @@ const REGISTRY = {
     prefPath: null,
     title: () => 'Payout reminder',
     message: (d) => d.message || 'You have a pending payout that needs your attention.',
-    actionUrl: () => '/sharers-payouts',
+    actionUrl: () => '/wallet',
   },
   payout_cancelled: {
     category: 'payouts',
@@ -602,7 +868,7 @@ const REGISTRY = {
     prefPath: null,
     title: () => 'Payout cancelled',
     message: (d) => d.reason || 'A payout was cancelled.',
-    actionUrl: () => '/sharers-payouts',
+    actionUrl: () => '/wallet',
   },
   payout_disputed: {
     category: 'payouts',
@@ -612,7 +878,7 @@ const REGISTRY = {
     prefPath: null,
     title: () => 'Payout disputed',
     message: (d) => d.reason || 'A payout has been disputed and is under review.',
-    actionUrl: () => '/sharers-payouts',
+    actionUrl: () => '/wallet',
   },
 
   // ── Referrals ───────────────────────────────────────────────────────────
@@ -644,8 +910,8 @@ const REGISTRY = {
     color: 'success',
     defaultChannels: IN_APP_PUSH,
     prefPath: null,
-    title: () => 'Level up!',
-    message: (d) => `You reached level ${d.level || 'up'}. Keep it up!`,
+    title: () => 'You reached a new level',
+    message: (d) => (d.level ? `You’re now level ${d.level}.` : 'You moved up a level.'),
     actionUrl: () => '/rewards',
   },
   streak_milestone: {
@@ -655,7 +921,7 @@ const REGISTRY = {
     defaultChannels: IN_APP_PUSH,
     prefPath: null,
     title: () => 'Streak milestone',
-    message: (d) => `You're on a ${d.streak || ''}-day streak! 🔥`,
+    message: (d) => `You're on a ${d.streak || ''}-day streak.`,
     actionUrl: () => '/rewards',
   },
   leaderboard_rank: {
@@ -684,14 +950,41 @@ const REGISTRY = {
         // next step explicitly, or the creator has no idea why nothing is
         // paying out.
         return d.payout_ready
-          ? `The HonestNeed team upgraded ${campaignName(d)} to a Share Campaign. Review the reward settings to start paid sharing.`
-          : `The HonestNeed team upgraded ${campaignName(d)} to a Share Campaign. Add a payout method, then set your reward amount to start rewarding people who share it.`;
+          ? `The Honest Need team upgraded ${campaignName(d)} to a Share Campaign. Review the reward settings to start paid sharing.`
+          : `The Honest Need team upgraded ${campaignName(d)} to a Share Campaign. Add a payout method, then set your reward amount to start rewarding people who share it.`;
       }
       if (d.initiator_type === 'sponsor') {
         return `${actor(d)}'s upgrade request for ${campaignName(d)} is now live — supporters can earn rewards for sharing it.`;
       }
       return `${campaignName(d)} was upgraded to a Share Campaign. Supporters can now earn rewards for sharing it.`;
     },
+    actionUrl: campaignUrl,
+  },
+  upgrade_request_received: {
+    category: 'campaigns',
+    color: 'info',
+    defaultChannels: IN_APP_ONLY,
+    prefPath: 'campaign_notifications.upgrades',
+    title: () => 'A campaign is asking for an upgrade',
+    message: (d) => `“${d.campaign_title || 'A campaign'}” would like people to earn a reward for sharing it.`,
+    actionUrl: () => '/upgrade-requests',
+  },
+  upgrade_request_fulfilled: {
+    category: 'campaigns',
+    color: 'success',
+    defaultChannels: ALL,
+    prefPath: 'campaign_notifications.upgrades',
+    title: () => 'Someone upgraded your campaign',
+    message: (d) => `“${d.campaign_title || 'Your campaign'}” can now reward people for sharing it.`,
+    actionUrl: campaignUrl,
+  },
+  upgrade_pool_granted: {
+    category: 'campaigns',
+    color: 'success',
+    defaultChannels: ALL,
+    prefPath: 'campaign_notifications.upgrades',
+    title: () => 'The community pool upgraded your campaign',
+    message: (d) => `“${d.campaign_title || 'Your campaign'}” can now reward people for sharing it.`,
     actionUrl: campaignUrl,
   },
   campaign_upgrade_requested: {
@@ -783,6 +1076,36 @@ const REGISTRY = {
   },
 
   // ── System / admin ──────────────────────────────────────────────────────
+  identity_approved: {
+    category: 'system',
+    icon_emoji: '✅',
+    color: 'success',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'Your ID is confirmed',
+    message: () => 'People can now see that we’ve checked who you are.',
+    actionUrl: () => '/profile?tab=verification',
+  },
+  identity_rejected: {
+    category: 'system',
+    icon_emoji: '🪪',
+    color: 'warning',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'We couldn’t confirm your ID',
+    message: (d) => d.reason || 'Please send clearer photos and we’ll look again.',
+    actionUrl: () => '/verify/identity',
+  },
+  identity_needs_more_info: {
+    category: 'system',
+    icon_emoji: '🪪',
+    color: 'warning',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'We need another look at your ID',
+    message: (d) => d.reason || 'Please send your photos again.',
+    actionUrl: () => '/verify/identity',
+  },
   system_alert: {
     category: 'system',
     icon_emoji: '🔔',
@@ -793,13 +1116,58 @@ const REGISTRY = {
     message: (d) => d.message || 'You have a new system notification.',
     actionUrl: (d) => d.action_url || null,
   },
+  // ── Monthly draw ────────────────────────────────────────────────────────
+  draw_won: {
+    category: 'business',
+    icon_emoji: '🎟️',
+    color: 'success',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'You won the monthly draw',
+    message: (d) =>
+      `You won ${money(d) || 'the prize'} in the ${d.draw_title || 'monthly draw'}. Claim it by ${dayOf(d.claim_by) || 'the date on the page'}.`,
+    actionUrl: (d) => (d.draw_id ? `/sweepstakes/${d.draw_id}/claim` : '/sweepstakes'),
+  },
+  draw_claim_approved: {
+    category: 'business',
+    icon_emoji: '🎟️',
+    color: 'success',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'Your prize claim is approved',
+    message: (d) =>
+      `We’re sending ${money(d) || 'your prize'} to the bank account you gave us.`,
+    actionUrl: (d) => (d.draw_id ? `/sweepstakes/${d.draw_id}/claim` : '/sweepstakes'),
+  },
+  draw_claim_rejected: {
+    category: 'business',
+    icon_emoji: '🎟️',
+    color: 'warning',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'About your prize claim',
+    message: (d) =>
+      `${d.final ? 'We can’t pay this prize' : `Please check your claim and send it again by ${dayOf(d.claim_by) || 'the deadline'}`}. ${d.reason || ''}`.trim(),
+    actionUrl: (d) => (d.draw_id ? `/sweepstakes/${d.draw_id}/claim` : '/sweepstakes'),
+  },
+  draw_paid: {
+    category: 'business',
+    icon_emoji: '🎟️',
+    color: 'success',
+    defaultChannels: ALL,
+    prefPath: null,
+    title: () => 'Your prize is on its way',
+    message: (d) =>
+      `We’ve sent ${money(d) || 'your prize'}${d.ending ? ` to your account ending ${d.ending}` : ''}. Banks can take a few days to show it.`,
+    actionUrl: (d) => (d.draw_id ? `/sweepstakes/${d.draw_id}/claim` : '/sweepstakes'),
+  },
   admin_message: {
     category: 'system',
     icon_emoji: '📣',
     color: 'primary',
     defaultChannels: ['in_app', 'email'],
     prefPath: null,
-    title: (d) => d.title || 'Message from HonestNeed',
+    title: (d) => d.title || 'A message from Honest Need',
     message: (d) => d.message || 'You have a new message from the team.',
     actionUrl: (d) => d.action_url || null,
   },

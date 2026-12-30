@@ -7,6 +7,7 @@ const express = require('express');
 const ShareController = require('../controllers/ShareController');
 const { authMiddleware } = require('../middleware/authMiddleware');
 
+const { ownerOnly } = require('../utils/campaignAccess');
 const router = express.Router();
 
 /**
@@ -17,7 +18,7 @@ const router = express.Router();
 router.post('/campaigns/:campaignId/share', authMiddleware, ShareController.recordShare);
 
 // GET /campaigns/:campaignId/shares - Get shares for campaign
-router.get('/campaigns/:campaignId/shares', ShareController.getSharesByCampaign);
+router.get('/campaigns/:campaignId/shares', ownerOnly, ShareController.getSharesByCampaign);
 
 // GET /campaigns/:campaignId/shares/stats - Get share statistics
 router.get('/campaigns/:campaignId/shares/stats', ShareController.getShareStats);
@@ -67,13 +68,12 @@ router.get('/campaigns/:campaignId/share-config', ShareController.getShareConfig
 router.post('/campaigns/:campaignId/referral/click', ShareController.recordReferralClick);
 
 // ✅ NEW: GET /campaigns/:campaignId/referral/stats/:referralCode - Get stats for a referral link
-router.get('/campaigns/:campaignId/referral/stats/:referralCode', ShareController.getReferralStats);
 
 // POST /campaigns/:campaignId/referral/visit - Record referral visit
 router.post('/campaigns/:campaignId/referral/visit', ShareController.recordReferralVisit);
 
 // GET /campaigns/:campaignId/referrals - Get campaign referral analytics
-router.get('/campaigns/:campaignId/referrals', ShareController.getCampaignReferralAnalytics);
+router.get('/campaigns/:campaignId/referrals', ownerOnly, ShareController.getCampaignReferralAnalytics);
 
 // GET /user/referral-performance - Get supporter's referral performance
 router.get('/user/referral-performance', authMiddleware, ShareController.getSupporterReferralPerformance);
@@ -102,6 +102,9 @@ router.post(
   ShareController.confirmPayoutReceived
 );
 
+/** Take back a request that hasn't been paid yet. */
+router.post('/sharer/payouts/:withdrawalId/campaigns/:campaignId/cancel', authMiddleware, ShareController.cancelSharerPayout);
+
 /**
  * Share Budget Routes
  */
@@ -110,30 +113,11 @@ router.post(
 router.post('/campaigns/:campaignId/reload-share', authMiddleware, ShareController.requestShareBudgetReload);
 
 /**
- * Share Verification Routes (Admin)
- */
-
-// GET /admin/shares/pending - List pending shares for admin review (admin only)
-router.get('/admin/shares/pending', authMiddleware, ShareController.getPendingSharesForReview);
-
-// GET /admin/shares/:shareId - Get share details for admin review (admin only)
-router.get('/admin/shares/:shareId', authMiddleware, ShareController.getShareForReview);
-
-// POST /admin/shares/:shareId/verify - Verify (approve) a share (admin only)
-router.post('/admin/shares/:shareId/verify', authMiddleware, ShareController.verifyShare);
-
-// POST /admin/shares/:shareId/reject - Reject a share with reason (admin only)
-router.post('/admin/shares/:shareId/reject', authMiddleware, ShareController.rejectShare);
-
-/**
  * Share Appeal Routes
  */
 
 // POST /shares/:shareId/appeal - Submit appeal for rejected share (supporter)
 router.post('/shares/:shareId/appeal', authMiddleware, ShareController.submitShareAppeal);
-
-// POST /admin/shares/:shareId/appeal/review - Review and decide on appeal (admin only)
-router.post('/admin/shares/:shareId/appeal/review', authMiddleware, ShareController.reviewShareAppeal);
 
 /**
  * ===== CONVERSION TRACKING ROUTES =====
@@ -142,15 +126,13 @@ router.post('/admin/shares/:shareId/appeal/review', authMiddleware, ShareControl
 
 // POST /campaigns/:campaignId/conversion - Record a conversion (visitor completes action)
 // Called when visitor who came from referral link completes action
-router.post('/campaigns/:campaignId/conversion', ShareController.recordConversion);
 
 // GET /campaigns/:campaignId/analytics/conversions - Campaign conversion analytics
 // Shows aggregate conversion metrics for all shares in campaign
-router.get('/campaigns/:campaignId/analytics/conversions', authMiddleware, ShareController.getCampaignConversionAnalytics);
+router.get('/campaigns/:campaignId/analytics/conversions', ownerOnly, ShareController.getCampaignConversionAnalytics);
 
 // GET /shares/:shareId/analytics - Individual share conversion analytics
 // Shows clicks, conversions, conversion rate for specific share
-router.get('/shares/:shareId/analytics', ShareController.getShareConversionAnalytics);
 
 // GET /user/conversion-analytics - Supporter's conversion analytics
 // Aggregated across all shares, grouped by campaign and channel
@@ -165,21 +147,5 @@ router.get('/user/conversion-analytics', authMiddleware, ShareController.getSupp
  * createSharerPayoutRequest normalizes both legacy body shapes
  * ({ amountCents | amount_cents, paymentMethod | payout_method, accountDetails }).
  */
-
-/**
- * Admin Reload Routes
- */
-
-// GET /admin/reload-share - List reload requests
-router.get('/admin/reload-share', authMiddleware, ShareController.listShareBudgetReloads);
-
-// GET /admin/reload-share/:reloadId - Get reload details
-router.get('/admin/reload-share/:reloadId', authMiddleware, ShareController.getShareBudgetReloadDetails);
-
-// POST /admin/reload-share/:reloadId/verify - Approve reload
-router.post('/admin/reload-share/:reloadId/verify', authMiddleware, ShareController.verifyShareBudgetReload);
-
-// POST /admin/reload-share/:reloadId/reject - Reject reload
-router.post('/admin/reload-share/:reloadId/reject', authMiddleware, ShareController.rejectShareBudgetReload);
 
 module.exports = router;

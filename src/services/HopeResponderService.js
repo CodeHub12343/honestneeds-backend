@@ -16,6 +16,12 @@ const NotificationDispatcher = require('./NotificationDispatcher');
 const { VOLUNTEER_XP, HOPE_RESPONDER } = require('../config/volunteerProgram');
 const winstonLogger = require('../utils/winstonLogger');
 
+const PEOPLE = [
+  { path: 'requester_id', select: 'display_name username profile_picture' },
+  { path: 'responders.volunteer_id', select: 'display_name username profile_picture' },
+];
+const LIVE = () => ({ status: { $in: ['open', 'matched'] }, expires_at: { $gt: new Date() } });
+
 class HopeResponderError extends Error {
   constructor(message, statusCode = 400, code = 'HOPE_RESPONDER_ERROR') {
     super(message);
@@ -42,12 +48,12 @@ class HopeResponderService {
   static async enroll(userId, data = {}) {
     const profile = await VolunteerProfile.findByUserId(userId);
     if (!profile) {
-      throw new HopeResponderError('Volunteer profile required', 403, 'NO_VOLUNTEER_PROFILE');
+      throw new HopeResponderError('Make a volunteer profile first', 403, 'NO_VOLUNTEER_PROFILE');
     }
 
     const coords = toCoordinates(data);
     if (!coords) {
-      throw new HopeResponderError('Valid latitude and longitude are required', 400, 'INVALID_LOCATION');
+      throw new HopeResponderError('Set the location first', 400, 'INVALID_LOCATION');
     }
 
     const categories = Array.isArray(data.categories)
@@ -56,7 +62,8 @@ class HopeResponderService {
 
     const wasEnrolled = profile.hope_responder.enrolled;
     profile.hope_responder.enrolled = true;
-    if (HOPE_RESPONDER.auto_verify && profile.hope_responder.status !== 'suspended') {
+    // Changing details later doesn't put someone who's off call back on it.
+    if (HOPE_RESPONDER.auto_verify && !profile.hope_responder.verified && profile.hope_responder.status !== 'suspended') {
       // Auto-verify: responders go straight to active so they can accept
       // requests immediately (no admin gate). Suspended responders are excluded.
       profile.hope_responder.verified = true;
@@ -126,11 +133,15 @@ class HopeResponderService {
   static async createRequest(userId, data = {}) {
     const coords = toCoordinates(data);
     if (!coords) {
-      throw new HopeResponderError('Valid latitude and longitude are required', 400, 'INVALID_LOCATION');
+      throw new HopeResponderError('Set the location first', 400, 'INVALID_LOCATION');
     }
     if (!HOPE_RESPONDER.categories.includes(data.category)) {
       throw new HopeResponderError('Invalid category', 400, 'INVALID_CATEGORY');
     }
+
+    // Every call alerts people nearby, so one person can't send out dozens.
+    const live = await HopeResponderRequest.countDocuments({ requester_id: userId, ...LIVE() });
+    if (live >= 3) throw new HopeResponderError('You already have 3 calls for help open. Close one before you ask again.', 409, 'TOO_MANY_OPEN');
 
     const ttlHours = Math.min(72, Math.max(1, Number(data.expires_in_hours) || 24));
 
@@ -154,6 +165,7 @@ class HopeResponderService {
     const matches = await this.findMatchingResponders(request);
     request.notified_count = matches.length;
     await request.save();
+    this._tell(matches.map((m) => m.user_id), 'hope_responder_call', request);
 
     winstonLogger.info('🆘 Need Now request created', {
       requestId: request._id.toString(),
@@ -162,7 +174,7 @@ class HopeResponderService {
       notified: matches.length,
     });
 
-    return { request: request.toObject(), notified_responders: matches.length };
+    return { request: this._shape(request.toObject(), userId), notified_responders: matches.length };
   }
 
   /**
@@ -214,36 +226,54 @@ class HopeResponderService {
   static async acceptRequest(userId, requestId) {
     const profile = await VolunteerProfile.findByUserId(userId);
     if (!profile || !profile.hope_responder.verified || profile.hope_responder.status !== 'active') {
-      throw new HopeResponderError('Only active, verified responders can accept', 403, 'NOT_ACTIVE_RESPONDER');
+      const h = profile?.hope_responder;
+      throw new HopeResponderError(
+        h?.status === 'suspended'
+          ? 'You can’t answer calls for help at the moment. Contact support if you think that’s wrong'
+          : h?.status === 'pending'
+            ? 'We’re still checking your details. You can answer calls once that’s done'
+            : h?.enrolled
+              ? 'Turn yourself on call first'
+              : 'Sign up as a Hope Responder first',
+        403,
+        'NOT_ACTIVE_RESPONDER'
+      );
     }
 
-    const request = await HopeResponderRequest.findById(requestId);
-    if (!request) throw new HopeResponderError('Request not found', 404, 'REQUEST_NOT_FOUND');
-    if (request.requester_id.toString() === userId.toString()) {
-      throw new HopeResponderError('You cannot respond to your own request', 400, 'OWN_REQUEST');
+    const me = profile.user_id;
+    // A place is only given while there's one left, in one step.
+    const mine = { $elemMatch: { volunteer_id: me, status: { $ne: 'withdrawn' } } };
+    const before = await HopeResponderRequest.findOneAndUpdate({ _id: requestId }, { $pull: { responders: { volunteer_id: me, status: 'withdrawn' } } }).lean();
+    if (!before) throw new HopeResponderError('We couldn’t find that call for help', 404, 'REQUEST_NOT_FOUND');
+    const request = await HopeResponderRequest.findOneAndUpdate(
+      {
+        _id: requestId,
+        requester_id: { $ne: me },
+        ...LIVE(),
+        responders: { $not: mine },
+        $expr: { $lt: [{ $size: { $filter: { input: '$responders', cond: { $ne: ['$$this.status', 'withdrawn'] } } } }, '$responders_needed'] },
+      },
+      {
+        $push: { responders: { volunteer_id: me, volunteer_profile_id: profile._id, status: 'accepted', accepted_at: new Date() } },
+        $set: { status: 'matched' },
+      },
+      { new: true }
+    )
+      .populate(PEOPLE)
+      .lean();
+    if (!request) {
+      if (String(before.requester_id) === String(me)) throw new HopeResponderError('This is your own call for help', 400, 'OWN_REQUEST');
+      if (before.responders.some((r) => String(r.volunteer_id) === String(me) && r.status !== 'withdrawn')) {
+        throw new HopeResponderError('You’ve already said you’ll help', 409, 'ALREADY_ACCEPTED');
+      }
+      const over = !['open', 'matched'].includes(before.status) || (before.expires_at && before.expires_at < new Date());
+      throw new HopeResponderError(over ? 'This call for help has closed' : 'Enough people are already on their way', 409, 'NOT_ACCEPTING');
     }
-    if (!request.isAcceptingResponders()) {
-      throw new HopeResponderError('Request is no longer accepting responders', 409, 'NOT_ACCEPTING');
-    }
-    if (request.responders.some((r) => r.volunteer_id.toString() === userId.toString() && r.status !== 'withdrawn')) {
-      throw new HopeResponderError('You have already accepted this request', 409, 'ALREADY_ACCEPTED');
-    }
 
-    request.responders.push({
-      volunteer_id: userId,
-      volunteer_profile_id: profile._id,
-      status: 'accepted',
-      accepted_at: new Date(),
-    });
-    if (request.status === 'open') request.status = 'matched';
-    await request.save();
-
-    profile.hope_responder.responses_count += 1;
-    await profile.save();
-
-    this.notifyRequester(request, userId, 'hope_responder_accepted');
-
-    return request.toObject();
+    const again = before.responders.some((r) => String(r.volunteer_id) === String(me));
+    if (!again) await VolunteerProfile.updateOne({ _id: profile._id }, { $inc: { 'hope_responder.responses_count': 1 } });
+    this._tell([before.requester_id], 'hope_responder_accepted', request, me);
+    return this._shape(request, me);
   }
 
   /**
@@ -254,49 +284,75 @@ class HopeResponderService {
     if (!allowed.includes(status)) {
       throw new HopeResponderError('Invalid status', 400, 'INVALID_STATUS');
     }
-    const request = await HopeResponderRequest.findById(requestId);
-    if (!request) throw new HopeResponderError('Request not found', 404, 'REQUEST_NOT_FOUND');
+    const from = { on_the_way: ['accepted'], arrived: ['accepted', 'on_the_way'], completed: ['accepted', 'on_the_way', 'arrived'], withdrawn: ['accepted', 'on_the_way', 'arrived'] }[status];
+    const request = await HopeResponderRequest.findOneAndUpdate(
+      { _id: requestId, status: { $in: ['open', 'matched'] }, responders: { $elemMatch: { volunteer_id: userId, status: { $in: from } } } },
+      { $set: { 'responders.$.status': status, ...(status === 'completed' && { 'responders.$.completed_at': new Date() }) } },
+      { new: true }
+    )
+      .populate(PEOPLE)
+      .lean();
+    if (!request) {
+      const found = await HopeResponderRequest.findById(requestId).select('status responders').lean();
+      if (!found) throw new HopeResponderError('We couldn’t find that call for help', 404, 'REQUEST_NOT_FOUND');
+      if (!found.responders.some((r) => String(r.volunteer_id) === String(userId))) throw new HopeResponderError('Say you’ll help first', 403, 'NOT_RESPONDER');
+      throw new HopeResponderError(['open', 'matched'].includes(found.status) ? 'You’ve already told them that' : 'This call for help has closed', 409, 'INVALID_STATE');
+    }
+    if (status === 'withdrawn' && !request.responders.some((r) => r.status !== 'withdrawn')) {
+      // Nobody is coming any more, so it goes back to looking for help.
+      await HopeResponderRequest.updateOne({ _id: requestId, status: 'matched', responders: { $not: { $elemMatch: { status: { $ne: 'withdrawn' } } } } }, { $set: { status: 'open' } });
+      request.status = 'open';
+    }
 
-    const entry = request.responders.find((r) => r.volunteer_id.toString() === userId.toString());
-    if (!entry) throw new HopeResponderError('You are not a responder on this request', 403, 'NOT_RESPONDER');
-
-    entry.status = status;
-    if (status === 'completed') entry.completed_at = new Date();
-    await request.save();
-
-    const NOTIFY_ON = { on_the_way: 'hope_responder_on_the_way', arrived: 'hope_responder_arrived' };
-    if (NOTIFY_ON[status]) this.notifyRequester(request, userId, NOTIFY_ON[status]);
-
-    return request.toObject();
+    const type = { on_the_way: 'hope_responder_on_the_way', arrived: 'hope_responder_arrived', withdrawn: 'hope_responder_withdrew' }[status];
+    if (type) this._tell([request.requester_id], type, request, userId);
+    return this._shape(request, userId);
   }
 
-  /**
-   * Best-effort: notify a request's owner about a responder action. Never throws
-   * — a notification failure must not roll back the responder's action.
-   * @param {object} request - HopeResponderRequest document
-   * @param {string} responderUserId - the acting responder's user id
-   * @param {string} type - notification registry type key
-   */
-  static notifyRequester(request, responderUserId, type) {
+  /** Let people know, without holding up whoever pressed the button. */
+  static _tell(userIds, type, request, actorId, extra = {}) {
     (async () => {
-      try {
-        // Don't notify the requester about their own action (self-response).
-        if (String(request.requester_id) === String(responderUserId)) return;
-        const responder = await User.findById(responderUserId).select('display_name username').lean();
+      const actor = actorId && (await User.findById(actorId).select('display_name username').lean());
+      for (const who of userIds) {
         await NotificationDispatcher.notify({
-          userId: request.requester_id,
+          userId: who?._id ?? who,
           type,
           data: {
-            actor_name: responder?.display_name || responder?.username || 'A responder',
+            actor_name: actor ? actor.display_name || actor.username || 'A responder' : undefined,
             request_id: String(request._id),
             request_title: request.title,
             category: request.category,
+            city: request.city || undefined,
+            urgency: request.urgency,
+            ...extra,
           },
         });
-      } catch (err) {
-        winstonLogger.warn('HopeResponder notifyRequester failed', { type, error: err.message });
       }
-    })();
+    })().catch((err) => winstonLogger.warn('Hope Responder notification failed', { type, error: err.message }));
+  }
+
+  /**
+   * What someone may see of a call. Only the person asking, people who said
+   * they'll come, and staff get the exact place, phone number and names.
+   * Everyone else gets the area, to within about a kilometer.
+   */
+  static _shape(r, viewerId, isStaff = false) {
+    const id = (x) => String(x?._id ?? x);
+    const coming = (r.responders || []).filter((e) => e.status !== 'withdrawn');
+    const mine = coming.find((e) => id(e.volunteer_id) === String(viewerId));
+    const own = id(r.requester_id) === String(viewerId);
+    const inside = own || isStaff || !!mine;
+    const { address_text, contact_phone, contact_method, responders, requester_id, location, campaign_id, resolution_note, notified_count, __v, ...open } = r;
+    return {
+      ...open,
+      own,
+      my_status: mine ? mine.status : null,
+      coming_count: coming.length,
+      location: inside ? location : roughly(location),
+      responders: own || isStaff ? responders : [],
+      ...(inside && { address_text, contact_phone, contact_method, requester_id }),
+      ...((own || isStaff) && { notified_count, resolution_note, campaign_id }),
+    };
   }
 
   /**
@@ -304,114 +360,90 @@ class HopeResponderService {
    * responders who saw it through.
    */
   static async resolveRequest(userId, requestId, { note = null, isAdmin = false } = {}) {
-    const request = await HopeResponderRequest.findById(requestId);
-    if (!request) throw new HopeResponderError('Request not found', 404, 'REQUEST_NOT_FOUND');
-    if (!isAdmin && request.requester_id.toString() !== userId.toString()) {
-      throw new HopeResponderError('Not your request', 403, 'FORBIDDEN');
-    }
-    if (['resolved', 'cancelled'].includes(request.status)) {
-      throw new HopeResponderError('Request already closed', 409, 'ALREADY_CLOSED');
-    }
-
-    request.status = 'resolved';
-    request.resolved_at = new Date();
-    request.resolution_note = note;
-
-    // Credit responders who accepted (and didn't withdraw).
-    const credited = request.responders.filter((r) => r.status !== 'withdrawn');
-    for (const entry of credited) {
-      if (entry.status !== 'completed') entry.status = 'completed';
-      if (!entry.completed_at) entry.completed_at = new Date();
-    }
-    await request.save();
-
-    // Award volunteer XP best-effort to each credited responder.
-    await Promise.all(
-      credited.map(async (entry) => {
-        try {
-          const profile = await VolunteerProfile.findById(entry.volunteer_profile_id);
-          if (!profile) return;
-          profile.hope_responder.resolved_count += 1;
-          profile.xp = (profile.xp || 0) + VOLUNTEER_XP.hope_responder_resolved;
-          profile.recomputeLevel();
-          VolunteerProgramService.evaluateBadges(profile);
-          await profile.save();
-        } catch (err) {
-          winstonLogger.error('Failed to credit Hope Responder', { error: err.message });
-        }
-      })
-    );
-
-    winstonLogger.info('✅ Need Now request resolved', {
-      requestId: request._id.toString(),
-      respondersCredited: credited.length,
+    const request = await this._close(userId, requestId, isAdmin, {
+      status: 'resolved',
+      resolved_at: new Date(),
+      resolution_note: note ? String(note).slice(0, 1000) : null,
     });
-
-    return request.toObject();
+    const credited = request.responders.filter((r) => r.status !== 'withdrawn');
+    await Promise.all(
+      credited.map((entry) =>
+        VolunteerProgramService.credit(entry.volunteer_profile_id, {
+          xp: VOLUNTEER_XP.hope_responder_resolved,
+          inc: { 'hope_responder.resolved_count': 1 },
+        }).catch((err) => winstonLogger.error('Failed to credit Hope Responder', { error: err.message }))
+      )
+    );
+    return this._shape(request, userId, isAdmin);
   }
 
-  /**
-   * Requester (or admin) cancels an open/matched request.
-   */
   static async cancelRequest(userId, requestId, isAdmin = false) {
-    const request = await HopeResponderRequest.findById(requestId);
-    if (!request) throw new HopeResponderError('Request not found', 404, 'REQUEST_NOT_FOUND');
-    if (!isAdmin && request.requester_id.toString() !== userId.toString()) {
-      throw new HopeResponderError('Not your request', 403, 'FORBIDDEN');
+    return this._shape(await this._close(userId, requestId, isAdmin, { status: 'cancelled' }), userId, isAdmin);
+  }
+
+  /** Close a call once, finish off everyone's part in it, and tell them. */
+  static async _close(userId, requestId, isAdmin, set) {
+    const request = await HopeResponderRequest.findOneAndUpdate(
+      { _id: requestId, status: { $in: ['open', 'matched', 'expired'] }, ...(isAdmin ? {} : { requester_id: userId }) },
+      { $set: set },
+      { new: true }
+    );
+    if (!request) {
+      const found = await HopeResponderRequest.findById(requestId).select('requester_id').lean();
+      if (!found) throw new HopeResponderError('We couldn’t find that call for help', 404, 'REQUEST_NOT_FOUND');
+      if (!isAdmin && String(found.requester_id) !== String(userId)) throw new HopeResponderError('Only the person who asked can do this', 403, 'FORBIDDEN');
+      throw new HopeResponderError('This call for help is already closed', 409, 'ALREADY_CLOSED');
     }
-    if (['resolved', 'cancelled'].includes(request.status)) {
-      throw new HopeResponderError('Request already closed', 409, 'ALREADY_CLOSED');
+    const helpers = request.responders.filter((r) => r.status !== 'withdrawn');
+    if (set.status === 'resolved') {
+      for (const entry of helpers) {
+        entry.status = 'completed';
+        entry.completed_at = entry.completed_at || new Date();
+      }
+      await request.save();
     }
-    request.status = 'cancelled';
-    await request.save();
-    return request.toObject();
+    this._tell(helpers.map((h) => h.volunteer_id), 'hope_responder_closed', request, null, { status: set.status });
+    return (await request.populate(PEOPLE)).toObject();
   }
 
   /**
    * Browse open requests near a point (for responders to discover) or by city.
    * @param {Object} opts - { latitude, longitude, radius_km, category, city, page, limit }
    */
-  static async browseRequests(opts = {}, viewerId = null) {
+  static async browseRequests(opts = {}, viewerId = null, isStaff = false) {
     const page = Math.max(1, parseInt(opts.page, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(opts.limit, 10) || 20));
     const skip = (page - 1) * limit;
 
-    const query = { status: { $in: ['open', 'matched'] } };
+    // Calls that are still running, plus any this person is helping with.
+    const query = { $or: [LIVE(), { status: 'matched', responders: { $elemMatch: { volunteer_id: viewerId, status: { $ne: 'withdrawn' } } } }] };
     if (opts.category && HOPE_RESPONDER.categories.includes(opts.category)) query.category = opts.category;
     if (opts.city) query.city = new RegExp(`^${escapeRegex(opts.city)}$`, 'i');
 
     const coords = toCoordinates(opts);
+    const radiusKm = Math.min(200, Math.max(1, Number(opts.radius_km) || HOPE_RESPONDER.default_radius_km));
     if (coords) {
-      const radiusKm = Math.min(200, Math.max(1, Number(opts.radius_km) || HOPE_RESPONDER.default_radius_km));
-      query.location = {
-        $near: {
-          $geometry: { type: 'Point', coordinates: coords },
-          $maxDistance: radiusKm * 1000,
-        },
-      };
+      // A little wider than asked; the rounded place decides below.
+      query.location = { $geoWithin: { $centerSphere: [coords, (radiusKm + 2) / 6371] } };
     }
 
-    // $near can't be combined with skip-based count cheaply; run find then count.
-    const [requests, total] = await Promise.all([
-      HopeResponderRequest.find(query).skip(skip).limit(limit).lean(),
-      coords ? null : HopeResponderRequest.countDocuments(query),
-    ]);
-
-    // Annotate each request with the viewer's own (non-withdrawn) responder
-    // status so the UI can persist "Accepted / On the way / …" across reloads.
-    if (viewerId) {
-      const vid = String(viewerId);
-      for (const r of requests) {
-        const mine = (r.responders || []).find(
-          (e) => String(e.volunteer_id) === vid && e.status !== 'withdrawn'
-        );
-        r.my_status = mine ? mine.status : null;
-      }
-    }
+    const found = await HopeResponderRequest.find(query).sort({ created_at: -1 }).limit(500).populate(PEOPLE).lean();
+    const rank = (r) => HOPE_RESPONDER.urgency_levels.indexOf(r.urgency);
+    // Distance is measured to the rounded place, so nobody can narrow down an
+    // exact address by searching from different spots.
+    const far = (r) => {
+      const [lng, lat] = roughly(r.location).coordinates;
+      return coords ? haversineKm(coords[1], coords[0], lat, lng) : 0;
+    };
+    const all = found
+      .map((r) => ({ shown: this._shape(r, viewerId, isStaff), far: far(r) }))
+      .filter((x) => !coords || x.shown.my_status || x.far <= radiusKm)
+      .sort((x, y) => !!y.shown.my_status - !!x.shown.my_status || rank(y.shown) - rank(x.shown) || x.far - y.far || y.shown.created_at - x.shown.created_at)
+      .map((x) => x.shown);
 
     return {
-      requests,
-      pagination: { page, limit, total: total ?? requests.length, totalPages: total ? Math.ceil(total / limit) : 1 },
+      requests: all.slice(skip, skip + limit),
+      pagination: { page, limit, total: all.length, totalPages: Math.max(1, Math.ceil(all.length / limit)) },
     };
   }
 
@@ -419,6 +451,11 @@ class HopeResponderService {
    * Requests the caller has created.
    */
   static async listMyRequests(userId, { page = 1, limit = 20, status } = {}) {
+    // Calls that ran out of time with nobody on the way.
+    await HopeResponderRequest.updateMany(
+      { requester_id: userId, status: { $in: ['open', 'matched'] }, expires_at: { $lt: new Date() }, responders: { $not: { $elemMatch: { status: { $ne: 'withdrawn' } } } } },
+      { $set: { status: 'expired' } }
+    );
     const skip = (page - 1) * limit;
     const query = { requester_id: userId };
     if (status) query.status = status;
@@ -429,20 +466,24 @@ class HopeResponderService {
         .limit(limit)
         // Populate accepted responders so the requester can see who's helping
         // and start an in-app conversation with them.
-        .populate('responders.volunteer_id', 'display_name username avatar_url')
+        .populate(PEOPLE)
         .lean(),
       HopeResponderRequest.countDocuments(query),
     ]);
-    return { requests, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
+    return { requests: requests.map((r) => this._shape(r, userId)), pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
   }
 
-  static async getRequestById(requestId) {
-    const request = await HopeResponderRequest.findById(requestId)
-      .populate('responders.volunteer_id', 'display_name username avatar_url')
-      .lean();
-    if (!request) throw new HopeResponderError('Request not found', 404, 'REQUEST_NOT_FOUND');
-    return request;
+  static async getRequestById(requestId, viewerId, isStaff = false) {
+    const request = await HopeResponderRequest.findById(requestId).populate(PEOPLE).lean();
+    if (!request) throw new HopeResponderError('We couldn’t find that call for help', 404, 'REQUEST_NOT_FOUND');
+    return this._shape(request, viewerId, isStaff);
   }
+}
+
+/** About a kilometer: enough to judge how far away it is, not to find a door. */
+function roughly(location) {
+  const [lng = 0, lat = 0] = location?.coordinates || [];
+  return { type: 'Point', coordinates: [Math.round(lng * 100) / 100, Math.round(lat * 100) / 100] };
 }
 
 function haversineKm(lat1, lng1, lat2, lng2) {

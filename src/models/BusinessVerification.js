@@ -48,8 +48,10 @@ const businessVerificationSchema = new mongoose.Schema(
           enum: BUSINESS_DOCUMENT_TYPES,
           required: true,
         },
-        url: { type: String, required: true },
+        // Papers are private and opened with a short-lived link. Only old ones have an address.
+        url: { type: String, default: null },
         public_id: { type: String, default: null },
+        format: { type: String, default: null },
         _id: false,
       },
     ],
@@ -71,6 +73,8 @@ const businessVerificationSchema = new mongoose.Schema(
 
     submitted_at: { type: Date, default: Date.now },
     reviewed_at: { type: Date, default: null },
+    // When the papers are deleted: 90 days after a decision
+    purge_after: { type: Date, default: null },
   },
   {
     timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },
@@ -79,12 +83,15 @@ const businessVerificationSchema = new mongoose.Schema(
 
 businessVerificationSchema.index({ status: 1, submitted_at: 1 }); // review queue
 businessVerificationSchema.index({ business_id: 1, status: 1 });
+businessVerificationSchema.index({ purge_after: 1 }, { sparse: true });
 
 /**
  * Strip private document URLs from any serialized output.
  */
 businessVerificationSchema.methods.toJSON = function toJSON() {
   const obj = this.toObject();
+  delete obj.tax_id;
+  delete obj.reviewer_id;
   if (Array.isArray(obj.documents)) {
     obj.documents = obj.documents.map((d) => ({ document_type: d.document_type }));
   }

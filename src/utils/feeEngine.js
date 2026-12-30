@@ -27,17 +27,18 @@ function parseRate(envVal, fallback) {
 // Override per-environment with the matching env var.
 // ─────────────────────────────────────────────
 
-// Platform fee on donations. Policy: 5%. (Manual model: this is owed by the
-// creator to the platform, tracked on the fee-settlement ledger — see CF-3.)
-const DONATION_FEE_RATE = parseRate(process.env.DONATION_FEE_RATE, 0.05);
+// Platform fee on donations. Policy: none (was 5% until 2026-12-30). When set,
+// it is owed by the creator to the platform, tracked on the fee-settlement
+// ledger — see CF-3.
+const DONATION_FEE_RATE = parseRate(process.env.DONATION_FEE_RATE, 0);
 
-// Fee on share-budget reloads. Policy: 20%.
-const SHARE_RELOAD_FEE_RATE = parseRate(process.env.SHARE_RELOAD_FEE_RATE, 0.20);
+// Fee on share-budget reloads. Policy: none (was 20% until 2026-12-30).
+const SHARE_RELOAD_FEE_RATE = parseRate(process.env.SHARE_RELOAD_FEE_RATE, 0);
 
 // General/sponsorship platform fee. Policy: 20%. (Unchanged — sponsorship etc.)
 const PLATFORM_FEE_RATE = parseRate(process.env.PLATFORM_FEE_RATE, 0.20);
 
-const WITHDRAWAL_FEE_RATE = parseRate(process.env.WITHDRAWAL_FEE_RATE, 0.07); // 7 % on withdrawals
+const WITHDRAWAL_FEE_RATE = parseRate(process.env.WITHDRAWAL_FEE_RATE, 0); // none (was 7% until 2026-12-30)
 
 // Integer percentage labels for display (derived — never hard-code "20%"/"5%").
 const DONATION_FEE_PERCENT = Math.round(DONATION_FEE_RATE * 100);

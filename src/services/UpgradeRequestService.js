@@ -68,12 +68,14 @@ class UpgradeRequestService {
     }
     if (campaign.campaign_type !== 'fundraising') {
       throw new UpgradeRequestError(
-        'This campaign is not a Free Campaign',
+        'This campaign already pays people for sharing',
         409,
         'NOT_UPGRADEABLE'
       );
     }
     CampaignUpgradeService.assertCampaignEligible(campaign);
+    // One that ran out must not stand in the way of a new one.
+    await this.expireLapsed(new Date(), { campaign_id: campaign._id });
 
     // Soft 24h rate-limit — counts any status so a cancel+reopen pattern is
     // caught too.
@@ -84,7 +86,7 @@ class UpgradeRequestService {
     });
     if (recentCount >= SOFT_RATE_LIMIT_PER_DAY) {
       throw new UpgradeRequestError(
-        `This campaign has already made ${recentCount} upgrade requests today. Try again later.`,
+        'You’ve asked a few times today already. Try again tomorrow',
         429,
         'UPGRADE_REQUEST_RATE_LIMIT'
       );
@@ -105,7 +107,7 @@ class UpgradeRequestService {
       if (err && err.code === 11000) {
         const existing = await UpgradeRequest.findOne({ campaign_id: campaign._id, status: 'open' });
         throw new UpgradeRequestError(
-          'An open upgrade request already exists for this campaign',
+          'You’ve already asked for this campaign. It’s waiting for a sponsor',
           409,
           'UPGRADE_REQUEST_EXISTS',
           existing && { existing_id: String(existing._id) }
@@ -183,6 +185,7 @@ class UpgradeRequestService {
    * Owner's own history (any status).
    */
   static async listMine({ ownerId, page = 1, limit = 25 }) {
+    await this.expireLapsed(new Date(), { owner_id: ownerId });
     const skip = (Math.max(1, page) - 1) * Math.min(Math.max(1, limit), 100);
     const safeLimit = Math.min(Math.max(1, limit), 100);
     const [items, total] = await Promise.all([
@@ -210,6 +213,7 @@ class UpgradeRequestService {
     const claimed = await UpgradeRequest.findOneAndUpdate(
       {
         _id: requestId,
+        owner_id: { $ne: sponsorId },
         status: 'open',
         expires_at: { $gt: now },
       },
@@ -271,7 +275,7 @@ class UpgradeRequestService {
         data: {
           request_id: String(claimed._id),
           campaign_id: claimed.campaign_ref,
-          sponsor_id: String(sponsorId),
+          campaign_title: claimed.campaign_title,
         },
       });
 
@@ -300,9 +304,9 @@ class UpgradeRequestService {
   /**
    * Expire open requests whose expires_at has passed. Call from a scheduler.
    */
-  static async expireLapsed(now = new Date()) {
+  static async expireLapsed(now = new Date(), only = {}) {
     const r = await UpgradeRequest.updateMany(
-      { status: 'open', expires_at: { $lte: now } },
+      { ...only, status: 'open', expires_at: { $lte: now } },
       { $set: { status: 'expired' } }
     );
     return { expired: r.modifiedCount || 0 };
@@ -313,23 +317,12 @@ class UpgradeRequestService {
   static async _notifySponsors(doc, campaign) {
     // Candidates: active users who opted in. Keeps the fanout bounded so a
     // single request can't DDoS the platform.
-    const PAGE_SIZE = 500;
-    const audience = await User.find(
-      {
-        _id: { $ne: doc.owner_id },
-        blocked: { $ne: true },
-        deleted_at: null,
-        $or: [
-          { 'notification_preferences.upgrade_requests': { $exists: false } },
-          { 'notification_preferences.upgrade_requests': { $ne: false } },
-        ],
-      },
-      { _id: 1 }
-    )
-      .limit(PAGE_SIZE)
-      .lean();
-
-    if (audience.length === 0) return;
+    // Only people who have upgraded a campaign before. Everyone else finds it on the page.
+    const helped = (await UpgradeRequest.distinct('fulfilled_by_user_id', { status: 'fulfilled', pool_funded: { $ne: true } })).filter(
+      (id) => id && String(id) !== String(doc.owner_id)
+    );
+    if (!helped.length) return;
+    const audience = await User.find({ _id: { $in: helped }, blocked: { $ne: true }, deleted_at: null }, { _id: 1 }).limit(200).lean();
 
     await NotificationDispatcher.notifyMany(audience.map((u) => u._id), {
       type: 'upgrade_request_received',

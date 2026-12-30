@@ -9,8 +9,11 @@
 const express = require('express');
 const verificationController = require('../controllers/VerificationController');
 const personaController = require('../controllers/PersonaController');
-const { authMiddleware, requireAdmin } = require('../middleware/authMiddleware');
+const { authMiddleware } = require('../middleware/authMiddleware');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 const { createUploadMiddleware } = require('../middleware/uploadMiddleware');
+
+const limits = require('../middleware/accountLimits');
 
 const router = express.Router();
 
@@ -23,10 +26,12 @@ const identityUpload = createUploadMiddleware({
 // ── Authenticated user endpoints ──────────────────────────────────────
 router.get('/status', authMiddleware, verificationController.getStatus);
 
-router.post('/phone/send', authMiddleware, verificationController.sendPhoneCode);
+router.post('/phone/send', authMiddleware, limits.codes, verificationController.sendPhoneCode);
 router.post('/phone/verify', authMiddleware, verificationController.verifyPhone);
 
-router.post('/email/confirm', authMiddleware, verificationController.confirmEmail);
+router.post('/email/send', authMiddleware, limits.codes, verificationController.sendEmail);
+// No login needed: the link may be opened on another device
+router.post('/email/confirm', limits.linkCheck, verificationController.confirmEmail);
 
 router.post('/identity/upload', authMiddleware, identityUpload, verificationController.uploadIdentityAsset);
 router.post('/identity', authMiddleware, verificationController.submitIdentity);
@@ -37,9 +42,9 @@ router.get('/persona/me', authMiddleware, personaController.getMine);
 
 // ── Staff / Admin endpoints ───────────────────────────────────────────
 // requireAdmin is [authenticate, authorize(['admin'])]
-router.get('/admin/queue', requireAdmin, verificationController.listQueue);
-router.post('/admin/:submissionId/review', requireAdmin, verificationController.reviewIdentity);
-router.get('/admin/:submissionId/persona-report', requireAdmin, verificationController.getPersonaReportLink);
-router.post('/admin/:userId/org-badge', requireAdmin, verificationController.setOrgBadge);
+router.get('/admin/queue', staff(PERMISSIONS.VERIFICATION_VIEW), verificationController.listQueue);
+router.post('/admin/:submissionId/review', staff(PERMISSIONS.VERIFICATION_ACT), verificationController.reviewIdentity);
+router.get('/admin/:submissionId/persona-report', staff(PERMISSIONS.VERIFICATION_VIEW), verificationController.getPersonaReportLink);
+router.post('/admin/:userId/org-badge', staff(PERMISSIONS.VERIFICATION_ACT), verificationController.setOrgBadge);
 
 module.exports = router;

@@ -14,6 +14,9 @@ function validateProfileUpdate(body = {}) {
       return { valid: false, error: 'Username must be 3-30 chars (letters, numbers, _ or .)' };
     }
   }
+  for (const [field, name] of [['first_name', 'First name'], ['last_name', 'Last name']]) {
+    if (typeof body[field] === 'string' && body[field].trim().length > 60) return { valid: false, error: `${name} can’t be longer than 60 characters` };
+  }
   if (body.bio !== undefined && typeof body.bio === 'string' && body.bio.length > 2000) {
     return { valid: false, error: 'Bio must not exceed 2000 characters' };
   }

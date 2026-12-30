@@ -6,7 +6,8 @@
  * app.use('/api/protected', authMiddleware, routeHandler);
  */
 
-const { verifyToken, extractTokenFromHeader } = require('../utils/jwt');
+const { extractTokenFromHeader } = require('../utils/jwt');
+const { checkSession } = require('../utils/session');
 const { logger } = require('../utils/logger');
 const { resolveLocale } = require('./localeResolver');
 const { LOCALE_COOKIE } = require('../config/i18n');
@@ -16,57 +17,26 @@ const { LOCALE_COOKIE } = require('../config/i18n');
  * Extracts JWT from Authorization header and verifies it
  * Attaches verified user data to req.user
  */
-const authMiddleware = (req, res, next) => {
+const authMiddleware = async (req, res, next) => {
   try {
-    // Extract Authorization header (primary source)
+    // Only the header counts. Browsers attach cookies by themselves, so taking
+    // a login from one would let another website act as the person visiting it.
     const authHeader = req.headers.authorization;
-    
-    // Fallback: check for auth_token in cookies
-    const cookieToken = req.cookies?.auth_token;
 
-    logger.info('🔐 Auth Middleware: Processing request', {
-      path: req.path,
-      method: req.method,
-      hasAuthHeader: !!authHeader,
-      hasCookieToken: !!cookieToken,
-      authHeaderPreview: authHeader ? authHeader.substring(0, 50) + '...' : 'none',
-    });
-
-    if (!authHeader && !cookieToken) {
-      logger.warn('❌ Auth Middleware: Missing authorization header and no auth_token cookie', {
-        path: req.path,
-        method: req.method,
-        ip: req.ip,
-      });
-
-      const error = new Error('Missing authorization credentials (header or cookie)');
+    if (!authHeader) {
+      const error = new Error('Please log in to continue');
       error.statusCode = 401;
       error.code = 'MISSING_AUTH_CREDENTIALS';
       return next(error);
     }
 
-    // Extract token from "Bearer <token>" format OR use cookie token directly
-    let token;
-    if (authHeader) {
-      token = extractTokenFromHeader(authHeader);
-    } else if (cookieToken) {
-      token = cookieToken;
-    }
-
-    logger.info('🔍 Auth Middleware: Token extraction', {
-      tokenExtracted: !!token,
-      tokenLength: token ? token.length : 0,
-      tokenSource: authHeader ? 'authorization-header' : 'cookie',
-      tokenPreview: token ? token.substring(0, 30) + '...' : 'none',
-    });
+    const token = extractTokenFromHeader(authHeader);
 
     if (!token) {
       logger.warn('❌ Auth Middleware: No valid token extracted', {
         path: req.path,
         method: req.method,
         ip: req.ip,
-        authHeader: authHeader ? authHeader.substring(0, 50) : 'none',
-        hasCookie: !!cookieToken,
       });
 
       const error = new Error('Invalid or missing authentication token');
@@ -75,27 +45,18 @@ const authMiddleware = (req, res, next) => {
       return next(error);
     }
 
-    // Verify token
-    logger.info('🔑 Auth Middleware: About to verify token', {
-      tokenLength: token.length,
-    });
-
-    const decoded = verifyToken(token);
-
-    logger.info('✅ Auth Middleware: Token verified successfully', {
-      userId: decoded.userId,
-      roles: decoded.roles,
-      tokenType: decoded.type,
-      iat: decoded.iat,
-      exp: decoded.exp,
-    });
+    // The signature, and that the account and this login are still good
+    // (already checked once when the address passed through campaignGate)
+    const { decoded, role } = req.checkedSession?.token === token ? req.checkedSession : await checkSession(token);
 
     // Attach user context to request
     req.user = {
       _id: decoded.userId,  // MongoDB uses _id
       id: decoded.userId,
       userId: decoded.userId,
-      roles: decoded.roles,
+      // What they are now, not what they were when they logged in
+      role,
+      roles: [role],
       type: decoded.type,
       iat: decoded.iat,
       exp: decoded.exp,
@@ -113,14 +74,6 @@ const authMiddleware = (req, res, next) => {
       acceptLanguage: req.headers ? req.headers['accept-language'] : null,
     });
 
-    logger.info('📌 Auth Middleware: User context attached to request', {
-      'req.user._id': req.user._id,
-      'req.user.id': req.user.id,
-      'req.user.userId': req.user.userId,
-      'req.user.roles': req.user.roles,
-      'Object keys': Object.keys(req.user),
-    });
-
     logger.debug('User authenticated', {
       userId: req.user.id,
       roles: req.user.roles,
@@ -129,6 +82,8 @@ const authMiddleware = (req, res, next) => {
 
     next();
   } catch (error) {
+    if (error.sessionRefused) return next(error);
+
     // Handle specific JWT errors
     if (error.name === 'TokenExpiredError') {
       logger.warn('❌ Auth Middleware: Token expired', {
@@ -170,18 +125,12 @@ const authMiddleware = (req, res, next) => {
       return next(err);
     }
 
-    // Generic authentication error
-    logger.error('❌ Auth Middleware: Authentication middleware error', {
-      message: error.message,
-      name: error.name,
-      path: req.path,
-      ip: req.ip,
-      stack: error.stack,
-    });
-
-    const err = new Error('Authentication failed');
-    err.statusCode = 401;
-    err.code = 'AUTH_FAILED';
+    // Anything else is our problem, not theirs: a 401 here would log everyone
+    // out whenever the database is briefly out of reach.
+    logger.error('Could not check a login', { message: error.message, path: req.path, stack: error.stack });
+    const err = new Error('We couldn’t check your login just now. Please try again');
+    err.statusCode = 503;
+    err.code = 'AUTH_CHECK_FAILED';
     next(err);
   }
 };
@@ -191,7 +140,7 @@ const authMiddleware = (req, res, next) => {
  * Attempts to verify token but doesn't fail if missing
  * Useful for endpoints that work with or without authentication
  */
-const optionalAuthMiddleware = (req, res, next) => {
+const optionalAuthMiddleware = async (req, res, next) => {
   try {
     const authHeader = req.headers.authorization;
 
@@ -207,13 +156,15 @@ const optionalAuthMiddleware = (req, res, next) => {
       return next();
     }
 
-    // Try to verify token
-    const decoded = verifyToken(token);
+    const { decoded, role } = await checkSession(token);
+    req.checkedSession = { token, decoded, role };
 
     req.user = {
+      _id: decoded.userId,
       id: decoded.userId,
       userId: decoded.userId,
-      roles: decoded.roles,
+      role,
+      roles: [role],
       type: decoded.type,
       iat: decoded.iat,
       exp: decoded.exp,
@@ -245,7 +196,9 @@ const optionalAuthMiddleware = (req, res, next) => {
  * @param {string[]} requiredRoles - Array of required roles (user must have at least one)
  * @returns {function} Express middleware
  */
-const authorize = (requiredRoles = []) => {
+const authorize = (...roles) => {
+  // Works as authorize('admin'), authorize('admin', 'creator') or authorize(['admin'])
+  const requiredRoles = roles.flat().filter(Boolean);
   return (req, res, next) => {
     try {
       // Ensure user is authenticated (should be set by authMiddleware)

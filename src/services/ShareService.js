@@ -111,7 +111,7 @@ class ShareService {
       if (campaign.status !== 'active') {
         throw {
           code: 'CAMPAIGN_NOT_ACTIVE',
-          message: `Campaign is ${campaign.status}, shares are not accepted`,
+          message: 'This campaign isn’t live right now, so it can’t be shared.',
           statusCode: 409,
         };
       }
@@ -121,7 +121,7 @@ class ShareService {
       if (!rateLimitOk) {
         throw {
           code: 'RATE_LIMIT_EXCEEDED',
-          message: 'Too many shares from this IP. Maximum 10 per hour.',
+          message: 'You’ve shared this a lot in the last hour. Try again a little later.',
           statusCode: 429,
         };
       }
@@ -216,45 +216,19 @@ class ShareService {
         }
       }
 
-      // ===== UPDATE CAMPAIGN METRICS (COMPREHENSIVE) =====
-      // Update top-level share_count AND nested metrics with all tracking
-      if (!campaign.metrics) {
-        campaign.metrics = {};
-      }
-      
-      // Track total shares
-      campaign.metrics.total_shares = (campaign.metrics.total_shares || 0) + 1;
-      campaign.share_count = (campaign.share_count || 0) + 1; // 🔴 CRITICAL: Also update top-level field
-      
-      // Shares are recorded as free engagement; budget is only touched on conversion.
-      campaign.metrics.shares_free = (campaign.metrics.shares_free || 0) + 1;
-
-      // Track by channel
-      if (!campaign.metrics.shares_by_channel) {
-        campaign.metrics.shares_by_channel = {};
-      }
-      campaign.metrics.shares_by_channel[channel] = (campaign.metrics.shares_by_channel[channel] || 0) + 1;
-
-      // Update trending score (simple: +1 per share)
-      if (!campaign.metrics.trending_score) {
-        campaign.metrics.trending_score = 0;
-      }
-      campaign.metrics.trending_score += 1;
-      
-      // Update last metrics update timestamp
-      campaign.metrics.last_metrics_update = new Date();
-
-      winstonLogger.info('📊 Campaign metrics updated', {
-        campaignId,
-        metrics: {
-          share_count: campaign.share_count,
-          total_shares: campaign.metrics.total_shares,
-          shares_free: campaign.metrics.shares_free,
-          shares_by_channel: campaign.metrics.shares_by_channel,
+      // Added in place, so two people sharing at once both count.
+      const counted = campaign.schema.path(`metrics.shares_by_channel.${channel}`) ? channel : 'other';
+      await Campaign.updateOne(
+        { _id: campaignId },
+        {
+          $inc: {
+            share_count: 1,
+            'metrics.shares_free': 1,
+            [`metrics.shares_by_channel.${counted}`]: 1,
+          },
+          $set: { 'metrics.last_metrics_update': new Date() },
         }
-      });
-
-      await campaign.save();
+      );
 
       // ===== UPDATE CAMPAIGN SHARING GOALS =====
       // Update sharing_reach goals with share count
@@ -411,114 +385,57 @@ class ShareService {
    * @param {string} params.paymentMethod - Payment method
    * @returns {Promise<Object>} - Reload request result
    */
-  static async requestShareBudgetReload(params) {
-    const { campaignId, creatorId, amount, paymentMethod } = params;
+  static async requestShareBudgetReload({ campaignId, creatorId, amount, paymentMethod }) {
+    if (!Number.isInteger(amount) || amount < 1000 || amount > 100000000)
+      throw { code: 'INVALID_RELOAD_AMOUNT', message: 'Add between $10 and $1,000,000.', statusCode: 400 };
+    const before = await Campaign.findById(campaignId).select('creator_id share_config').lean();
+    if (!before) throw { code: 'CAMPAIGN_NOT_FOUND', message: 'We couldn’t find that campaign.', statusCode: 404 };
+    if (String(before.creator_id) !== String(creatorId))
+      throw { code: 'UNAUTHORIZED', message: 'Only the campaign’s owner can add to this budget.', statusCode: 403 };
 
-    try {
-      // Validate amount in cents: min $10 (1000 cents), max $1M
-      if (amount < 1000 || amount > 100000000) {
-        throw {
-          code: 'INVALID_RELOAD_AMOUNT',
-          message: 'Reload amount must be between $10 and $1,000,000',
-          statusCode: 400,
-        };
-      }
-
-      // Fetch campaign
-      const campaign = await Campaign.findById(campaignId);
-      if (!campaign) {
-        throw {
-          code: 'CAMPAIGN_NOT_FOUND',
-          message: 'Campaign does not exist',
-          statusCode: 404,
-        };
-      }
-
-      // Verify creator owns campaign
-      if (campaign.creator_id.toString() !== creatorId.toString()) {
-        throw {
-          code: 'UNAUTHORIZED',
-          message: 'Only campaign creator can top up the share budget',
-          statusCode: 403,
-        };
-      }
-
-      // Trust-based model: NO platform fee, NO admin verification. The full
-      // amount tops up the declared reward pool INSTANTLY and re-activates paid
-      // sharing if it now covers a reward.
-      const config = campaign.share_config || {};
-      const reloadId = `RELOAD-${new Date().getFullYear()}-${uuidv4().substring(0, 8).toUpperCase()}`;
-
-      // Apply the top-up to the declared pool + liability counter.
-      config.total_budget = (config.total_budget || 0) + amount;
-      const committedTotal = config.committed_total || 0;
-      config.committed_budget_remaining = Math.max(0, config.total_budget - committedTotal);
-
-      // Re-activate paid sharing if the pool now covers at least one reward.
-      if (
-        (config.amount_per_share || 0) > 0 &&
-        config.committed_budget_remaining >= config.amount_per_share
-      ) {
-        config.is_paid_sharing_active = true;
-      }
-      config.last_config_update = new Date();
-      campaign.share_config = config;
-      await campaign.save();
-
-      // Audit trail: record an already-approved, fee-free top-up.
-      const reloadRequest = new ShareBudgetReload({
-        reload_id: reloadId,
-        campaign_id: campaignId,
-        creator_id: creatorId,
-        requested_amount: amount,
-        gross_amount: amount,
-        platform_fee: 0,
-        net_amount: amount,
-        status: 'approved',
-        verified_by: creatorId,
-        verified_at: new Date(),
-        payment_method: paymentMethod,
-      });
-
-      await reloadRequest.save();
-
-      // Emit event (budget changed). No admin-notification event — nothing to approve.
-      shareEventEmitter.emit('share:budget_reloaded', {
-        reloadId,
-        campaignId,
-        creatorId,
-        amount,
-      });
-
-      winstonLogger.info('Share budget topped up (trust-based, instant, no fee)', {
-        reloadId,
-        campaignId,
-        amount,
-        newBudgetRemaining: config.committed_budget_remaining,
-        isPaidSharingActive: config.is_paid_sharing_active,
-      });
-
-      return {
-        success: true,
-        reloadId,
-        requestedAmount: amount,
-        platformFee: 0,
-        netAmount: amount,
-        status: 'approved',
-        newBudgetRemaining: config.committed_budget_remaining,
-        isPaidSharingActive: config.is_paid_sharing_active,
-        message: `Share budget topped up by $${(amount / 100).toFixed(2)}. Rewards are live immediately.`,
-      };
-    } catch (error) {
-      winstonLogger.error('Error topping up share budget', {
-        error: error.message,
-        campaignId,
-        creatorId,
-        amount,
-      });
-
-      throw error;
-    }
+    // Adding and working out what's left happen in one step, so a reward earned
+    // at the same moment can't be lost.
+    const total = { $add: [{ $ifNull: ['$share_config.total_budget', 0] }, amount] };
+    const left = { $max: [0, { $subtract: [total, { $ifNull: ['$share_config.committed_total', 0] }] }] };
+    await Campaign.updateOne({ _id: campaignId }, [
+      { $set: { 'share_config.committed_budget_remaining': left, 'share_config.total_budget': total, 'share_config.last_config_update': '$$NOW' } },
+    ]);
+    // Only restarts sharing that stopped because the money ran out.
+    await Campaign.updateOne(
+      {
+        _id: campaignId,
+        'share_config.paused_by_budget': true,
+        'share_config.amount_per_share': { $gt: 0 },
+        $expr: { $gte: ['$share_config.committed_budget_remaining', '$share_config.amount_per_share'] },
+      },
+      { $set: { 'share_config.is_paid_sharing_active': true, 'share_config.paused_by_budget': false } }
+    );
+    const after = await Campaign.findById(campaignId).select('share_config').lean();
+    const reloadId = `RELOAD-${new Date().getFullYear()}-${uuidv4().substring(0, 8).toUpperCase()}`;
+    await ShareBudgetReload.create({
+      reload_id: reloadId,
+      campaign_id: campaignId,
+      creator_id: creatorId,
+      requested_amount: amount,
+      gross_amount: amount,
+      platform_fee: 0,
+      net_amount: amount,
+      status: 'approved',
+      verified_by: creatorId,
+      verified_at: new Date(),
+      payment_method: paymentMethod,
+    });
+    return {
+      success: true,
+      reloadId,
+      requestedAmount: amount,
+      platformFee: 0,
+      netAmount: amount,
+      status: 'approved',
+      newBudgetRemaining: after.share_config.committed_budget_remaining,
+      isPaidSharingActive: after.share_config.is_paid_sharing_active,
+      message: `$${(amount / 100).toFixed(2)} added to your sharing budget.`,
+    };
   }
 
   /**
@@ -583,7 +500,7 @@ class ShareService {
         .sort({ created_at: -1 })
         .skip(skip)
         .limit(parseInt(limit))
-        .populate('supporter_id', 'name email');
+        .populate('supporter_id', 'display_name username avatar_url');
 
       const total = await ShareRecord.countDocuments({ campaign_id: campaignId });
 
@@ -614,43 +531,45 @@ class ShareService {
    * @returns {Promise<Object>} - Paginated shares
    */
   static async getSharesBySupporter(supporterId, options = {}) {
-    try {
-      const { page = 1, limit = 20 } = options;
-      const skip = (page - 1) * limit;
-
-      const shares = await ShareRecord.find({ supporter_id: supporterId })
+    const page = Math.max(1, parseInt(options.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(options.limit, 10) || 20));
+    const [shares, total] = await Promise.all([
+      ShareRecord.find({ supporter_id: supporterId })
         .sort({ created_at: -1 })
-        .skip(skip)
-        .limit(parseInt(limit))
-        .populate('campaign_id', 'title');
-
-      const total = await ShareRecord.countDocuments({ supporter_id: supporterId });
-
-      return {
-        shares: shares.map(s => ({
-          shareId: s.share_id,
-          campaignId: s.campaign_id?._id?.toString() || s.campaign_id?.toString() || '',
-          campaignTitle: s.campaign_id?.title || 'Unknown Campaign',
-          channel: s.channel,
-          is_paid: s.is_paid,
-          reward_amount: s.reward_amount,
-          status: s.status,
-          createdAt: s.created_at?.toISOString() || s.createdAt?.toISOString() || new Date().toISOString()
-        })),
-        total,
-        page,
-        limit
-      };
-    } catch (error) {
-      winstonLogger.error('Error getting shares by supporter', {
-        error: error.message
-      });
-      throw {
-        statusCode: 500,
-        message: 'Failed to retrieve shares',
-        error: error.message
-      };
-    }
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .populate('campaign_id', 'title')
+        .lean(),
+      ShareRecord.countDocuments({ supporter_id: supporterId }),
+    ]);
+    const earned = await Transaction.aggregate([
+      {
+        $match: {
+          transaction_type: 'share_reward',
+          related_share_id: { $in: shares.map((s) => s._id) },
+          status: { $in: ['owed', 'paid', 'pending_hold', 'approved'] },
+        },
+      },
+      { $group: { _id: '$related_share_id', cents: { $sum: '$amount_cents' } } },
+    ]);
+    const centsBy = new Map(earned.map((e) => [String(e._id), e.cents]));
+    return {
+      shares: shares.map((s) => ({
+        shareId: s.share_id,
+        referralCode: s.referral_code || null,
+        campaignId: String(s.campaign_id?._id || ''),
+        campaignTitle: s.campaign_id?.title || null,
+        channel: s.channel,
+        clicks: s.clicks || 0,
+        gifts: s.conversions || 0,
+        reward_amount: centsBy.get(String(s._id)) || 0,
+        status: s.status,
+        createdAt: s.created_at,
+      })),
+      total,
+      page,
+      limit,
+    };
   }
 
   /**
@@ -783,7 +702,7 @@ class ShareService {
             awarded: sweepstakesResult_raw.success !== false,
             entryCount: 1,
             totalEntries: sweepstakesResult_raw.totalEntries || sweepstakesResult_raw.entryCount,
-            period: SweepstakesSubmission.getCurrentDrawingPeriod(),
+            period: null,
           };
 
           winstonLogger.info('✅ Sweepstakes entry awarded to QR scanner', {
@@ -922,63 +841,41 @@ class ShareService {
    * @param {Object} options - Query options {limit, timeframe}
    * @returns {Promise<Object>} - Leaderboard data
    */
-  static async getLeaderboard(options = {}) {
-    try {
-      const { limit = 10, timeframe = 'all' } = options;
-
-      const matchStage = { is_paid: true, status: 'completed' };
-      if (timeframe === 'month') {
-        const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-        matchStage.created_at = { $gte: monthAgo };
-      } else if (timeframe === 'week') {
-        const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-        matchStage.created_at = { $gte: weekAgo };
-      }
-
-      const leaderboard = await ShareRecord.aggregate([
-        { $match: matchStage },
-        {
-          $group: {
-            _id: '$supporter_id',
-            totalEarnings: { $sum: '$reward_amount' },
-            shareCount: { $sum: 1 }
-          }
-        },
-        { $sort: { totalEarnings: -1 } },
-        { $limit: parseInt(limit) },
-        {
-          $lookup: {
-            from: 'users',
-            localField: '_id',
-            foreignField: '_id',
-            as: 'user'
-          }
-        }
-      ]);
-
-      return {
-        success: true,
-        data: {
-          leaderboard: leaderboard.map((item, index) => ({
-            rank: index + 1,
-            userId: item._id,
-            userName: item.user[0]?.display_name || 'Anonymous',
-            totalEarnings: item.totalEarnings,
-            shareCount: item.shareCount
-          })),
-          timeframe
-        }
-      };
-    } catch (error) {
-      winstonLogger.error('Error getting leaderboard', {
-        error: error.message
-      });
-      throw {
-        statusCode: 500,
-        message: 'Failed to retrieve leaderboard',
-        error: error.message
-      };
-    }
+  static async getLeaderboard({ campaignId = null, page = 1, limit = 20 } = {}) {
+    const at = Math.max(1, parseInt(page, 10) || 1);
+    const size = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
+    const match = { transaction_type: 'share_reward', status: { $in: ['owed', 'paid', 'pending_hold', 'approved'] } };
+    if (campaignId) match.campaign_id = new mongoose.Types.ObjectId(String(campaignId));
+    const [found] = await Transaction.aggregate([
+      { $match: match },
+      { $group: { _id: '$supporter_id', cents: { $sum: '$amount_cents' }, gifts: { $sum: 1 }, first: { $min: '$created_at' } } },
+      { $lookup: { from: 'users', localField: '_id', foreignField: '_id', as: 'user', pipeline: [{ $project: { display_name: 1, username: 1, avatar_url: 1, deleted_at: 1, blocked: 1 } }] } },
+      { $unwind: '$user' },
+      { $match: { 'user.deleted_at': null, 'user.blocked': { $ne: true } } },
+      { $sort: { cents: -1, first: 1 } },
+      { $facet: { rows: [{ $skip: (at - 1) * size }, { $limit: size }], all: [{ $count: 'n' }] } },
+    ]);
+    const ids = found.rows.map((r) => r._id);
+    const shares = await ShareRecord.aggregate([
+      { $match: { supporter_id: { $in: ids }, ...(campaignId && { campaign_id: match.campaign_id }) } },
+      { $group: { _id: '$supporter_id', n: { $sum: 1 } } },
+    ]);
+    const sharesBy = new Map(shares.map((s) => [String(s._id), s.n]));
+    return {
+      filter: campaignId ? { type: 'campaign', campaign_id: String(campaignId) } : { type: 'global' },
+      total_participants: found.all[0]?.n || 0,
+      page: at,
+      limit: size,
+      entries: found.rows.map((r, i) => ({
+        rank: (at - 1) * size + i + 1,
+        user_id: r._id,
+        user_name: r.user.display_name || r.user.username || null,
+        user_picture: r.user.avatar_url || null,
+        total_earnings: r.cents,
+        total_shares: sharesBy.get(String(r._id)) || 0,
+        total_conversions: r.gifts,
+      })),
+    };
   }
 
   /**
@@ -1301,57 +1198,6 @@ class ShareService {
   }
 
   /**
-   * Track multiple share events in bulk
-   * @param {string} userId - User ID
-   * @param {Array} events - Array of share events
-   * @returns {Promise<Object>} - Bulk tracking result
-   */
-  static async bulkTrackShareEvents(userId, events) {
-    try {
-      const results = [];
-      
-      for (const event of events) {
-        const { campaignId, channel, timestamp } = event;
-        
-        const shareRecord = new ShareRecord({
-          share_id: this.generateShareId(),
-          campaign_id: campaignId,
-          supporter_id: userId,
-          channel,
-          status: 'completed',
-          created_at: timestamp || new Date()
-        });
-
-        await shareRecord.save();
-        results.push({
-          shareId: shareRecord._id,
-          campaign: campaignId,
-          channel,
-          status: 'recorded'
-        });
-      }
-
-      return {
-        success: true,
-        data: {
-          tracked: results.length,
-          results
-        }
-      };
-    } catch (error) {
-      winstonLogger.error('Error bulk tracking shares', {
-        error: error.message,
-        userId
-      });
-      throw {
-        statusCode: 500,
-        message: 'Failed to track shares in bulk',
-        error: error.message
-      };
-    }
-  }
-
-  /**
    * Get detailed share information
    * @param {string} shareId - Share record ID
    * @param {string} userId - User ID (for authorization)
@@ -1465,50 +1311,12 @@ class ShareService {
    * @returns {Promise<Object>} - Platform performance data
    */
   static async getPlatformPerformance(userId) {
-    try {
-      const shares = await ShareRecord.find({ supporter_id: userId });
-
-      const byPlatform = {};
-      shares.forEach(s => {
-        if (!byPlatform[s.channel]) {
-          byPlatform[s.channel] = {
-            platform: s.channel,
-            shares: 0,
-            earnings: 0,
-            avgEarning: 0,
-            successRate: 0
-          };
-        }
-        byPlatform[s.channel].shares += 1;
-        byPlatform[s.channel].earnings += s.reward_amount || 0;
-      });
-
-      // Calculate averages and success rates
-      for (const platform in byPlatform) {
-        const data = byPlatform[platform];
-        data.avgEarning = data.shares > 0 ? Math.round(data.earnings / data.shares) : 0;
-        data.successRate = data.shares > 0 ? Math.round((data.earnings / (data.shares * 100)) * 100) : 0;
-      }
-
-      return {
-        success: true,
-        data: {
-          platforms: Object.values(byPlatform),
-          totalEarnings: shares.reduce((sum, s) => sum + (s.reward_amount || 0), 0),
-          totalShares: shares.length
-        }
-      };
-    } catch (error) {
-      winstonLogger.error('Error getting platform performance', {
-        error: error.message,
-        userId
-      });
-      throw {
-        statusCode: 500,
-        message: 'Failed to retrieve platform performance',
-        error: error.message
-      };
-    }
+    const [{ data }, shares] = await Promise.all([
+      this.getUserEarnings(userId),
+      ShareRecord.aggregate([{ $match: { supporter_id: new mongoose.Types.ObjectId(String(userId)) } }, { $group: { _id: '$channel', n: { $sum: 1 } } }]),
+    ]);
+    const platforms = shares.map((s) => ({ platform: s._id, shares: s.n, earnings: data.byPlatform[s._id]?.earnings || 0 }));
+    return { success: true, data: { platforms, totalEarnings: data.total, totalShares: shares.reduce((n, s) => n + s.n, 0) } };
   }
 
   /**
@@ -1573,65 +1381,6 @@ class ShareService {
         message: 'Failed to retrieve share history',
         error: error.message
       };
-    }
-  }
-
-  /**
-   * Process share withdrawal request
-   * @param {string} userId - User ID
-   * @param {number} amountCents - Amount in cents
-   * @param {string} method - Withdrawal method (stripe, bank, paypal)
-   * @returns {Promise<Object>} - Withdrawal request data
-   */
-  static async processWithdrawal(userId, amountCents, method) {
-    try {
-      // Verify user has sufficient earnings
-      const earnings = await this.getUserEarnings(userId);
-      if (earnings.data.available < amountCents) {
-        throw {
-          statusCode: 400,
-          message: 'Insufficient earnings for withdrawal',
-          available: earnings.data.available
-        };
-      }
-
-      // Map legacy method names to the schema's payment_type enum
-      const paymentTypeMap = { bank: 'bank_transfer', bank_transfer: 'bank_transfer', stripe: 'stripe', paypal: 'paypal', mobile_money: 'mobile_money' };
-      const paymentType = paymentTypeMap[method] || 'bank_transfer';
-
-      // Create withdrawal record (field names per ShareWithdrawal schema)
-      const ShareWithdrawal = require('../models/ShareWithdrawal');
-      const withdrawal = new ShareWithdrawal({
-        withdrawal_id: `WD-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-        user_id: userId,
-        amount_requested: amountCents,
-        payment_type: paymentType,
-        status: 'pending',
-        requested_at: new Date()
-      });
-
-      await withdrawal.save();
-
-      winstonLogger.info('Withdrawal requested', {
-        withdrawalId: withdrawal._id,
-        userId,
-        amountCents,
-        method
-      });
-
-      return {
-        success: true,
-        data: {
-          withdrawalId: withdrawal._id,
-          amount: amountCents,
-          method,
-          status: 'pending',
-          requestedAt: withdrawal.requested_at,
-          expectedProcessing: '3-5 business days'
-        }
-      };
-    } catch (error) {
-      throw error;
     }
   }
 
@@ -1805,6 +1554,7 @@ class ShareService {
         pending_count: pendingRewards.length,
         can_request_payout: ledger.available_cents >= MIN_WITHDRAWAL_CENTS,
         total_available_for_payout: ledger.available_cents,
+        reserved_cents: ledger.reserved_cents,
       },
       rewards,
       verified_rewards: verifiedRewards,
@@ -1833,62 +1583,7 @@ class ShareService {
    * @returns {Promise<Object>}
    */
   static async getEarningsLedger(userId, campaignId = null) {
-    const ShareWithdrawal = require('../models/ShareWithdrawal');
-
-    const txQuery = {
-      supporter_id: userId,
-      transaction_type: 'share_reward',
-      status: { $in: ['owed', 'paid', 'pending_hold', 'approved'] },
-    };
-    if (campaignId) txQuery.campaign_id = campaignId;
-
-    const rewardTx = await Transaction.find(txQuery).select('amount_cents status');
-
-    let pending = 0; // legacy on-hold
-    let owed = 0; // claimable now (owed + legacy approved)
-    let paid = 0; // settled by creator
-    rewardTx.forEach((tx) => {
-      const amt = tx.amount_cents || 0;
-      if (tx.status === 'pending_hold') pending += amt;
-      else if (tx.status === 'owed' || tx.status === 'approved') owed += amt;
-      else if (tx.status === 'paid') paid += amt;
-    });
-
-    const withdrawals = await ShareWithdrawal.find({ user_id: userId });
-
-    const sumWithdrawals = (statuses) =>
-      withdrawals.reduce((sum, w) => {
-        if (!statuses.includes(w.status)) return sum;
-        if (campaignId) {
-          // Campaign-scoped: only count the portion attributed to this campaign
-          const cw = (w.campaign_withdrawals || []).find(
-            (x) => x.campaign_id?.toString() === campaignId.toString()
-          );
-          return sum + (cw ? cw.amount_cents : 0);
-        }
-        return sum + (w.amount_requested || 0);
-      }, 0);
-
-    const completed = sumWithdrawals(['completed']);
-    const reserved = sumWithdrawals(['pending', 'processing']);
-
-    // Settlement is status-driven: a settled reward leaves the owed bucket
-    // (→ 'paid'), so completed withdrawals are NOT subtracted from owed again.
-    // The (completed − paid) term only catches LEGACY withdrawals that completed
-    // before the pivot (when rewards stayed 'approved' rather than flipping to
-    // 'paid'); for new data paid ≥ completed so it contributes 0.
-    const legacyWithdrawn = Math.max(0, completed - paid);
-    const available = Math.max(0, owed - reserved - legacyWithdrawn);
-
-    return {
-      total_earned_cents: pending + owed + paid,
-      pending_cents: pending,
-      cleared_cents: owed,
-      paid_cents: paid,
-      withdrawn_cents: completed,
-      reserved_cents: reserved,
-      available_cents: available,
-    };
+    return require('./SharerLedger').totals(userId, campaignId);
   }
 }
 

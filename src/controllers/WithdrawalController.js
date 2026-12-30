@@ -791,14 +791,6 @@ class WithdrawalController {
 
       logger.info(`Withdrawal processed successfully: ${withdrawal._id}`);
 
-      // Send notification email
-      const user = await User.findById(withdrawal.user_id, 'email name');
-      await EmailService.sendWithdrawalCompleted(user.email, {
-        amount: withdrawal.net_payout_cents / 100,
-        payment_method: paymentMethod.display_name,
-        withdrawal_id: withdrawal._id,
-        transaction_id: result.transaction_id
-      });
     } catch (error) {
       logger.error(`Withdrawal processing failed: ${withdrawal._id}`, error);
 
@@ -819,14 +811,6 @@ class WithdrawalController {
         logger.warn(
           `Withdrawal marked as failed after ${withdrawal.retry_count} retries: ${withdrawal._id}`
         );
-
-        // Send failure notification
-        const user = await User.findById(withdrawal.user_id, 'email');
-        await EmailService.sendWithdrawalFailed(user.email, {
-          amount: withdrawal.amount_cents / 100,
-          error: withdrawal.error_message,
-          withdrawal_id: withdrawal._id
-        });
       } else {
         // Schedule retry
         withdrawal.status = 'pending_retry';

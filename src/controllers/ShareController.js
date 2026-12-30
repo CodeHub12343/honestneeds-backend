@@ -3,6 +3,7 @@
  * Handles share-related endpoints
  */
 
+const { addressOf } = require('../utils/visitor');
 const ShareService = require('../services/ShareService');
 const ShareConfigService = require('../services/ShareConfigService');
 const ReferralTrackingService = require('../services/ReferralTrackingService');
@@ -40,7 +41,7 @@ class ShareController {
       const supporterId = req.user._id;
 
       // Get IP address
-      const ipAddress = req.headers['x-forwarded-for'] || req.connection.remoteAddress || req.socket.remoteAddress || '';
+      const ipAddress = addressOf(req);
 
       // Validate input
       if (!channel) {
@@ -536,7 +537,7 @@ class ShareController {
       }
 
       // Get IP address
-      const ipAddress = req.headers['x-forwarded-for'] || req.connection.remoteAddress || '';
+      const ipAddress = addressOf(req);
 
       const result = await ReferralTrackingService.recordReferralVisit({
         shareId,
@@ -724,56 +725,38 @@ class ShareController {
   static async getSharerPayouts(req, res) {
     try {
       const ShareWithdrawal = require('../models/ShareWithdrawal');
-      const Campaign = require('../models/Campaign');
-      const userId = req.user._id;
-
-      const withdrawals = await ShareWithdrawal.find({ user_id: userId })
-        .sort({ requested_at: -1 })
-        .lean();
-
-      const campIds = [
-        ...new Set(
-          withdrawals.flatMap((w) =>
-            (w.campaign_withdrawals || []).map((cw) => cw.campaign_id?.toString()).filter(Boolean)
-          )
-        ),
-      ];
-      const camps = await Campaign.find({ _id: { $in: campIds } })
-        .select('title creator_id creator_name')
-        .lean();
-      const campById = {};
-      camps.forEach((c) => { campById[c._id.toString()] = c; });
-
-      const items = withdrawals.map((w) => ({
-        withdrawal_id: w.withdrawal_id,
-        status: w.status,
-        amount: (w.amount_requested || 0) / 100,
-        requested_at: w.requested_at,
-        payment_type: w.payment_type,
-        slices: (w.campaign_withdrawals || []).map((cw) => {
-          const c = campById[cw.campaign_id?.toString()] || {};
+      const claims = await ShareWithdrawal.find({ user_id: req.user._id }).sort({ requested_at: -1 }).lean();
+      const ids = [...new Set(claims.flatMap((c) => (c.campaign_withdrawals || []).map((s) => String(s.campaign_id))))];
+      const campaigns = await Campaign.find({ _id: { $in: ids } }).select('title creator_id').populate('creator_id', 'display_name username').lean();
+      const byId = new Map(campaigns.map((c) => [String(c._id), c]));
+      const items = claims.map((c) => ({
+        withdrawal_id: c.withdrawal_id,
+        status: c.status,
+        amount: (c.amount_requested || 0) / 100,
+        requested_at: c.requested_at,
+        payment_type: c.payment_type,
+        slices: (c.campaign_withdrawals || []).map((s) => {
+          const campaign = byId.get(String(s.campaign_id));
           return {
-            campaign_id: cw.campaign_id,
-            campaign_title: c.title || 'Campaign',
-            creator_name: c.creator_name || 'Creator',
-            amount: (cw.amount_cents || 0) / 100,
-            status: cw.status || 'pending', // pending | paid | cancelled
-            requested_at: w.requested_at,
-            paid_at: cw.paid_at || null,
-            received_at: cw.received_at || null,
-            cancelled_at: cw.cancelled_at || null,
-            reference: cw.transaction_reference || null,
-            proof_url: cw.payment_proof_url || null,
+            campaign_id: s.campaign_id,
+            campaign_title: campaign?.title || 'A campaign',
+            creator_name: campaign?.creator_id?.display_name || campaign?.creator_id?.username || 'The owner',
+            amount: (s.amount_cents || 0) / 100,
+            status: s.status || 'pending', // pending | disputed | paid | cancelled
+            requested_at: c.requested_at,
+            paid_at: s.paid_at || null,
+            received_at: s.received_at || null,
+            cancelled_at: s.cancelled_at || null,
+            reference: s.transaction_reference || null,
+            proof_url: s.payment_proof_url || null,
+            dispute_reason: s.status === 'disputed' ? s.dispute_reason || null : null,
           };
         }),
       }));
-
       return res.status(200).json({ success: true, data: { items } });
     } catch (error) {
-      return res.status(500).json({
-        success: false,
-        message: error.message || 'Failed to load payouts',
-      });
+      require('../utils/winstonLogger').error('getSharerPayouts failed', { error: error.message });
+      return res.status(500).json({ success: false, message: 'We couldn’t load your payments. Try again in a moment.' });
     }
   }
 
@@ -784,153 +767,76 @@ class ShareController {
   static async confirmPayoutReceived(req, res) {
     try {
       const ShareWithdrawal = require('../models/ShareWithdrawal');
-      const NotificationDispatcher = require('../services/NotificationDispatcher');
-      const userId = req.user._id;
       const { withdrawalId, campaignId } = req.params;
-
-      const w = await ShareWithdrawal.findOne({ withdrawal_id: withdrawalId, user_id: userId });
-      if (!w) {
-        return res.status(404).json({ success: false, message: 'Payout not found' });
-      }
-      const slice = (w.campaign_withdrawals || []).find(
-        (cw) => cw.campaign_id?.toString() === campaignId
+      const missing = () => res.status(404).json({ success: false, message: 'We couldn’t find that payment.' });
+      if (!/^[0-9a-fA-F]{24}$/.test(campaignId)) return missing();
+      const mine = { withdrawal_id: withdrawalId, user_id: req.user._id };
+      const at = new Date();
+      const claim = await ShareWithdrawal.findOneAndUpdate(
+        { ...mine, campaign_withdrawals: { $elemMatch: { campaign_id: campaignId, status: 'paid', received_at: null } } },
+        { $set: { 'campaign_withdrawals.$.received_at': at } },
+        { new: true }
       );
-      if (!slice) {
-        return res.status(404).json({ success: false, message: 'No payout slice for that campaign' });
+      if (!claim) {
+        const now = await ShareWithdrawal.findOne({ ...mine, 'campaign_withdrawals.campaign_id': campaignId }).lean();
+        const part = now?.campaign_withdrawals.find((s) => String(s.campaign_id) === campaignId);
+        if (!part) return missing();
+        // Pressing twice changes nothing.
+        if (part.received_at) return res.status(200).json({ success: true, data: { received_at: part.received_at } });
+        return res.status(409).json({ success: false, message: 'The owner hasn’t marked this as paid yet.' });
       }
-      if (slice.status !== 'paid') {
-        return res.status(400).json({ success: false, message: 'You can only confirm a slice that has been paid' });
-      }
-      if (slice.received_at) {
-        return res.status(400).json({ success: false, message: 'Already confirmed as received' });
-      }
-
-      slice.received_at = new Date();
-      await w.save();
-
-      // Phase 5: confirmed receipt strengthens the creator's reliability signal.
-      if (slice.paid_by) {
+      const part = claim.campaign_withdrawals.find((s) => String(s.campaign_id) === campaignId);
+      if (part.paid_by) {
+        await require('../services/CreatorReliabilityService').recordReceived(part.paid_by);
         try {
-          const CreatorReliabilityService = require('../services/CreatorReliabilityService');
-          await CreatorReliabilityService.recordReceived(slice.paid_by);
-        } catch (_) { /* non-fatal */ }
-      }
-
-      // Notify the creator who paid that the sharer confirmed receipt.
-      if (slice.paid_by) {
-        try {
+          const NotificationDispatcher = require('../services/NotificationDispatcher');
           await NotificationDispatcher.notify({
-            userId: slice.paid_by,
+            userId: part.paid_by,
             type: 'payout_received',
-            data: {
-              campaign_id: slice.campaign_id,
-              amount_cents: slice.amount_cents,
-              withdrawal_id: w.withdrawal_id,
-            },
+            data: { campaign_id: part.campaign_id, amount_cents: part.amount_cents, withdrawal_id: claim.withdrawal_id },
             overrides: {
-              title: '✅ Payout confirmed received',
-              message: `A sharer confirmed receiving their $${(slice.amount_cents / 100).toFixed(2)} payment.`,
-              action_url: '/sharers-payouts',
-              icon_emoji: '✅',
+              title: 'Your payment arrived',
+              message: `The person you paid $${(part.amount_cents / 100).toFixed(2)} says they got it.`,
+              action_url: `/sharers-payouts/${part.campaign_id}`,
               color: 'success',
             },
           });
-        } catch (_) { /* non-fatal */ }
+        } catch (_) {
+          /* the payment is confirmed either way */
+        }
       }
-
-      return res.status(200).json({ success: true, data: { received_at: slice.received_at } });
+      return res.status(200).json({ success: true, data: { received_at: at } });
     } catch (error) {
-      return res.status(500).json({
-        success: false,
-        message: error.message || 'Failed to confirm receipt',
-      });
+      require('../utils/winstonLogger').error('confirmPayoutReceived failed', { error: error.message });
+      return res.status(500).json({ success: false, message: 'That didn’t save. Try again in a moment.' });
     }
   }
 
-  /**
-   * POST /share/join
-   * Join share program for a campaign (alias for recordShare)
-   */
-  static async joinShareProgram(req, res) {
+  /** The sharer takes back a request that hasn’t been paid. The money goes back to being ready to ask for. */
+  static async cancelSharerPayout(req, res) {
     try {
-      const { campaignId, platform } = req.body;
-      const userId = req.user._id;
-
-      if (!campaignId || !platform) {
-        return res.status(400).json({
-          success: false,
-          error: 'MISSING_REQUIRED_FIELDS',
-          message: 'Campaign ID and platform required'
-        });
+      const ShareWithdrawal = require('../models/ShareWithdrawal');
+      const SharerLedger = require('../services/SharerLedger');
+      const { withdrawalId, campaignId } = req.params;
+      const missing = () => res.status(404).json({ success: false, message: 'We couldn’t find that request.' });
+      if (!/^[0-9a-fA-F]{24}$/.test(campaignId)) return missing();
+      const mine = { withdrawal_id: withdrawalId, user_id: req.user._id };
+      const claim = await ShareWithdrawal.findOneAndUpdate(
+        { ...mine, campaign_withdrawals: { $elemMatch: { campaign_id: campaignId, status: { $in: SharerLedger.OPEN } } } },
+        { $set: { 'campaign_withdrawals.$.status': 'cancelled', 'campaign_withdrawals.$.cancelled_at': new Date() } }
+      );
+      if (!claim) {
+        const now = await ShareWithdrawal.findOne({ ...mine, 'campaign_withdrawals.campaign_id': campaignId }).lean();
+        const part = now?.campaign_withdrawals.find((s) => String(s.campaign_id) === campaignId);
+        if (!part) return missing();
+        if (part.status === 'cancelled') return res.status(200).json({ success: true, data: { status: 'cancelled' } });
+        return res.status(409).json({ success: false, message: 'The owner has already paid this one.' });
       }
-
-      const result = await ShareService.recordShare({
-        campaignId,
-        supporterId: userId,
-        channel: platform,
-        ipAddress: req.headers['x-forwarded-for'] || req.ip,
-        userAgent: req.headers['user-agent'],
-        location: { country: req.headers['cf-ipcountry'] || null }
-      });
-
-      res.status(201).json({
-        success: true,
-        data: {
-          status: 'joined',
-          earnings: result.data?.reward_amount || 0,
-          message: 'Successfully joined share program'
-        }
-      });
+      await SharerLedger.refreshClaim(claim._id);
+      return res.status(200).json({ success: true, data: { status: 'cancelled' } });
     } catch (error) {
-      const statusCode = error.statusCode || 500;
-      res.status(statusCode).json({
-        success: false,
-        error: error.code || 'ERROR',
-        message: error.message
-      });
-    }
-  }
-
-  /**
-   * POST /share/track
-   * Track a share event
-   */
-  static async trackShareEvent(req, res) {
-    try {
-      const { campaignId, platform, eventType } = req.body;
-      const userId = req.user._id;
-
-      if (!campaignId || !platform) {
-        return res.status(400).json({
-          success: false,
-          error: 'MISSING_REQUIRED_FIELDS',
-          message: 'Campaign ID and platform required'
-        });
-      }
-
-      const result = await ShareService.recordShare({
-        campaignId,
-        supporterId: userId,
-        channel: platform,
-        ipAddress: req.headers['x-forwarded-for'] || req.ip,
-        userAgent: req.headers['user-agent'],
-        location: { country: req.headers['cf-ipcountry'] || null }
-      });
-
-      res.status(201).json({
-        success: true,
-        data: {
-          eventType: eventType || 'share',
-          tracked: true,
-          timestamp: new Date()
-        }
-      });
-    } catch (error) {
-      res.status(500).json({
-        success: false,
-        error: 'TRACK_FAILED',
-        message: 'Failed to track share event'
-      });
+      require('../utils/winstonLogger').error('cancelSharerPayout failed', { error: error.message });
+      return res.status(500).json({ success: false, message: 'That didn’t save. Try again in a moment.' });
     }
   }
 
@@ -1026,44 +932,6 @@ class ShareController {
   }
 
   /**
-   * POST /share/withdraw
-   * Request withdrawal of share earnings
-   */
-  static async requestWithdrawal(req, res) {
-    try {
-      const { amount, method } = req.body;
-      const userId = req.user._id;
-
-      if (!amount || !method) {
-        return res.status(400).json({
-          success: false,
-          error: 'MISSING_REQUIRED_FIELDS',
-          message: 'Amount and method required'
-        });
-      }
-
-      // Amount should be in cents
-      if (!Number.isInteger(amount) || amount < 500) { // Minimum $5 — unified with /wallet/withdrawals
-        return res.status(400).json({
-          success: false,
-          error: 'INVALID_AMOUNT',
-          message: 'Minimum withdrawal is 500 cents ($5)'
-        });
-      }
-
-      const result = await ShareService.processWithdrawal(userId, amount, method);
-      res.status(201).json(result);
-    } catch (error) {
-      const statusCode = error.statusCode || 500;
-      res.status(statusCode).json({
-        success: false,
-        error: error.code || 'WITHDRAWAL_ERROR',
-        message: error.message
-      });
-    }
-  }
-
-  /**
    * GET /share/:platform/performance
    * Get performance stats for a specific platform
    */
@@ -1106,17 +974,12 @@ class ShareController {
    */
   static async getLeaderboard(req, res) {
     try {
-      const { limit = 10, timeframe = 'all' } = req.query;
-
-      const result = await ShareService.getLeaderboard({ limit, timeframe });
-      res.json(result);
+      const { campaign_id: campaignId, page, limit } = req.query;
+      if (campaignId && !/^[0-9a-fA-F]{24}$/.test(campaignId)) return res.status(404).json({ success: false, message: 'We couldn’t find that campaign.' });
+      return res.json({ success: true, leaderboard: await ShareService.getLeaderboard({ campaignId, page, limit }) });
     } catch (error) {
-      const statusCode = error.statusCode || 500;
-      res.status(statusCode).json({
-        success: false,
-        error: error.code || 'LEADERBOARD_ERROR',
-        message: error.message
-      });
+      require('../utils/winstonLogger').error('getLeaderboard failed', { error: error.message });
+      return res.status(500).json({ success: false, message: 'We couldn’t load the leaderboard. Try again in a moment.' });
     }
   }
 
@@ -1144,35 +1007,6 @@ class ShareController {
       res.status(statusCode).json({
         success: false,
         error: error.code || 'REFERRAL_ERROR',
-        message: error.message
-      });
-    }
-  }
-
-  /**
-   * POST /share/bulk-track
-   * Track multiple share events at once
-   */
-  static async bulkTrackEvents(req, res) {
-    try {
-      const { events } = req.body;
-      const userId = req.user._id;
-
-      if (!Array.isArray(events) || events.length === 0) {
-        return res.status(400).json({
-          success: false,
-          error: 'INVALID_EVENTS',
-          message: 'Events array required and must not be empty'
-        });
-      }
-
-      const result = await ShareService.bulkTrackShareEvents(userId, events);
-      res.status(201).json(result);
-    } catch (error) {
-      const statusCode = error.statusCode || 500;
-      res.status(statusCode).json({
-        success: false,
-        error: error.code || 'BULK_TRACK_ERROR',
         message: error.message
       });
     }
@@ -1270,7 +1104,7 @@ class ShareController {
       const { qrCodeId, latitude, longitude, deviceType = 'unknown', notes } = req.body;
 
       // Get client IP
-      const ipAddress = req.headers['x-forwarded-for'] || req.connection.remoteAddress || req.socket.remoteAddress || '';
+      const ipAddress = addressOf(req);
 
       // Validate campaign exists
       const campaign = await Campaign.findById(campaignId);
@@ -1319,7 +1153,7 @@ class ShareController {
       const { referralToken } = req.params;
 
       // Get client IP and device info
-      const ipAddress = req.headers['x-forwarded-for'] || req.connection.remoteAddress || req.socket.remoteAddress || '';
+      const ipAddress = addressOf(req);
       const userAgent = req.headers['user-agent'];
 
       // Record the click
@@ -1469,7 +1303,7 @@ class ShareController {
 
       // Get visitor information
       const visitorId = req.user?._id || null;
-      const ipAddress = req.headers['x-forwarded-for'] || req.connection.remoteAddress || req.socket.remoteAddress || '';
+      const ipAddress = addressOf(req);
       const userAgent = req.headers['user-agent'] || '';
 
       // Record the click
@@ -1793,74 +1627,6 @@ class ShareController {
   }
 
   /**
-   * POST /campaigns/:campaignId/conversion
-   * Record a conversion from a referral link
-   * Called when visitor completes action (donation, signup, etc) via referral link
-   * 
-   * @param {Object} req - Express request
-   * @param {string} req.params.campaignId - Campaign ID (from URL)
-   * @param {string} req.body.ref - Referral code (from ?ref parameter)
-   * @param {string} req.body.conversionType - Type: 'donation', 'signup', 'form_submission', 'purchase'
-   * @param {number} req.body.conversionValue - Revenue in cents (0 if non-monetary)
-   * @returns {200} Conversion result with attribution
-   */
-  static async recordConversion(req, res) {
-    try {
-      const ConversionTrackingService = require('../services/ConversionTrackingService');
-      const { campaignId } = req.params;
-      const { ref: referralCode, conversionType = 'donation', conversionValue = 0, metadata = {} } = req.body;
-
-      // Validate required fields
-      if (!referralCode) {
-        return res.status(400).json({
-          success: false,
-          error: 'MISSING_REFERRAL_CODE',
-          message: 'Referral code (ref parameter) is required',
-        });
-      }
-
-      if (!campaignId) {
-        return res.status(400).json({
-          success: false,
-          error: 'MISSING_CAMPAIGN_ID',
-          message: 'Campaign ID is required',
-        });
-      }
-
-      // Record conversion
-      const result = await ConversionTrackingService.recordConversion({
-        referralCode,
-        campaignId,
-        visitorId: req.user?._id || null,
-        conversionType,
-        conversionValue,
-        ipAddress: req.headers['x-forwarded-for'] || req.connection.remoteAddress || 'unknown',
-        userAgent: req.get('user-agent') || 'unknown',
-        metadata,
-      });
-
-      if (!result.success) {
-        return res.status(500).json(result);
-      }
-
-      return res.status(200).json(result);
-    } catch (error) {
-      const winstonLogger = require('../utils/winstonLogger');
-      winstonLogger.error('❌ ShareController.recordConversion error', {
-        error: error.message,
-        campaignId: req.params.campaignId,
-        userId: req.user?._id,
-      });
-
-      return res.status(500).json({
-        success: false,
-        error: 'CONVERSION_RECORDING_FAILED',
-        message: error.message || 'Failed to record conversion',
-      });
-    }
-  }
-
-  /**
    * GET /campaigns/:campaignId/analytics/conversions
    * Get conversion analytics for a campaign
    * 
@@ -1998,204 +1764,35 @@ class ShareController {
    * Auth: Required
    */
   static async requestSharePayout(req, res) {
+    const PayoutService = require('../services/PayoutService');
+    const PaymentMethod = require('../models/PaymentMethod');
+    const no = (status, code, message, more) => res.status(status).json({ success: false, error: code, code, message, ...more });
     try {
-      const winstonLogger = require('../utils/winstonLogger');
-      const PayoutService = require('../services/PayoutService');
-      const PaymentMethod = require('../models/PaymentMethod');
-      const userId = req.user?._id;
+      const userId = req.user._id;
+      const { amountCents, paymentMethodId } = req.body;
+      if (!Number.isInteger(amountCents) || amountCents <= 0) return no(400, 'INVALID_AMOUNT', 'Enter an amount, like 25 or 25.50.');
+      if (amountCents < 500) return no(400, 'AMOUNT_TOO_SMALL', 'The smallest you can ask for is $5.');
 
-      if (!userId) {
-        return res.status(401).json({
-          success: false,
-          message: 'Unauthorized: User ID is required',
-        });
-      }
+      const usable = { user_id: userId, deleted_at: null, status: { $in: ['active', 'pending_verification'] }, type: { $in: ['bank_transfer', 'mobile_money', 'stripe'] } };
+      if (paymentMethodId && !/^[0-9a-fA-F]{24}$/.test(String(paymentMethodId))) return no(400, 'PAYMENT_METHOD_NOT_FOUND', 'Choose where you’d like to be paid.');
+      const paymentMethod = paymentMethodId
+        ? await PaymentMethod.findOne({ _id: paymentMethodId, ...usable })
+        : await PaymentMethod.findOne(usable).sort({ is_primary: -1, created_at: -1 });
+      if (!paymentMethod)
+        return paymentMethodId
+          ? no(400, 'PAYMENT_METHOD_NOT_FOUND', 'We couldn’t find that account. Choose another, or add one in Settings.')
+          : no(400, 'NO_PAYOUT_METHOD', 'Add an account in Settings first, so owners know where to send your money.');
 
-      const { amountCents, paymentMethodId: bodyPaymentMethodId, methodTypeHint } = req.body;
-
-      // Validate amount
-      if (!amountCents || amountCents <= 0) {
-        return res.status(400).json({
-          success: false,
-          message: 'Amount must be greater than 0',
-        });
-      }
-
-      // Enforce minimum withdrawal threshold ($5) — unified with /wallet/withdrawals
-      // (WithdrawalController) so sharers see one consistent minimum across both
-      // payout surfaces (/shares and /dashboard/share-rewards).
-      const MIN_WITHDRAWAL_CENTS = 500;
-      if (amountCents < MIN_WITHDRAWAL_CENTS) {
-        return res.status(400).json({
-          success: false,
-          message: `Minimum withdrawal is $${(MIN_WITHDRAWAL_CENTS / 100).toFixed(2)}`,
-        });
-      }
-
-      // C-1/C-2: resolve a REAL saved payment method the user already owns. We no
-      // longer fabricate a payment method from a free-text type string — that
-      // produced payout records with EMPTY payout details (so creators had nothing
-      // to pay to) and crashed (500) on types outside the PaymentMethod enum, e.g.
-      // 'paypal'. The sharer must have a saved, usable method on file.
-      const SUPPORTED_TYPES = ['bank_transfer', 'mobile_money', 'stripe'];
-      const usableFilter = {
-        user_id: userId,
-        deleted_at: null,
-        status: { $in: ['active', 'pending_verification'] },
-      };
-
-      let paymentMethodDoc = null;
-      if (bodyPaymentMethodId) {
-        // Canonical path: an explicit saved method was chosen.
-        if (!/^[0-9a-fA-F]{24}$/.test(String(bodyPaymentMethodId))) {
-          return res.status(400).json({
-            success: false,
-            code: 'INVALID_PAYMENT_METHOD_ID',
-            message: 'Invalid payout method selection.',
-          });
-        }
-        paymentMethodDoc = await PaymentMethod.findOne({ _id: bodyPaymentMethodId, ...usableFilter });
-        if (!paymentMethodDoc) {
-          return res.status(400).json({
-            success: false,
-            code: 'PAYMENT_METHOD_NOT_FOUND',
-            message:
-              'That payout method was not found, is not yours, or is no longer usable. Pick another or add one in Settings.',
-          });
-        }
-      } else {
-        // Back-compat: no id sent. Pick the best saved method — primary first,
-        // then the hinted type, then the most recently added usable method.
-        const candidates = await PaymentMethod.find(usableFilter).sort({ is_primary: -1, created_at: -1 });
-        if (methodTypeHint && SUPPORTED_TYPES.includes(methodTypeHint)) {
-          paymentMethodDoc =
-            candidates.find((m) => m.is_primary && m.type === methodTypeHint) ||
-            candidates.find((m) => m.type === methodTypeHint) ||
-            candidates[0] ||
-            null;
-        } else {
-          paymentMethodDoc = candidates[0] || null;
-        }
-      }
-
-      if (!paymentMethodDoc) {
-        return res.status(400).json({
-          success: false,
-          code: 'NO_PAYOUT_METHOD',
-          message:
-            'Add a payout method in Settings before requesting a payout, so creators know where to send your money.',
-        });
-      }
-      if (!SUPPORTED_TYPES.includes(paymentMethodDoc.type)) {
-        return res.status(400).json({
-          success: false,
-          code: 'UNSUPPORTED_PAYOUT_METHOD',
-          message: `Payout method type "${paymentMethodDoc.type}" is not supported for payouts.`,
-        });
-      }
-
-      const paymentMethodId = paymentMethodDoc._id;
-      const resolvedMethodType = paymentMethodDoc.type;
-
-      winstonLogger.info('💸 requestSharePayout: Processing payout request', {
-        userId,
-        amountCents,
-        paymentMethodId,
-        type: resolvedMethodType,
+      const claim = await PayoutService.createPayoutRequest({ userId, amountCents, paymentMethod });
+      return res.status(201).json({
+        success: true,
+        message: 'We’ve told the campaign’s owner. They’ll pay you directly.',
+        data: { payoutId: claim.withdrawal_id, amountCents, paymentMethodId: String(paymentMethod._id), status: 'pending', requestedAt: claim.requested_at },
       });
-
-      // Check if user has sufficient earnings
-      const ShareService = require('../services/ShareService');
-      const userEarnings = await ShareService.getUserEarnings(userId);
-
-      const availableEarnings = userEarnings.data?.verified_earnings_cents || 0;
-      if (availableEarnings < amountCents) {
-        return res.status(409).json({
-          success: false,
-          message: `Insufficient earnings. Available: $${(availableEarnings / 100).toFixed(2)}`,
-          availableEarningsCents: availableEarnings,
-          availableEarningsDollars: (availableEarnings / 100).toFixed(2),
-        });
-      }
-
-      // Create payout request with payment method ID
-      try {
-        const result = await PayoutService.createPayoutRequest({
-          userId,
-          amountCents,
-          paymentMethodId,
-        });
-
-        winstonLogger.info('✅ requestSharePayout: Payout request created', {
-          userId,
-          withdrawalId: result.withdrawal_id,
-          amountCents,
-          paymentMethodId,
-        });
-
-        // Estimate "by" date — manual model, so this is only indicative: the
-        // actual payout depends on each campaign creator settling directly.
-        const estimatedPayoutDate = new Date();
-        estimatedPayoutDate.setDate(estimatedPayoutDate.getDate() + 5);
-
-        return res.status(201).json({
-          success: true,
-          message: 'Payout request submitted successfully',
-          data: {
-            payoutId: result.withdrawal_id,
-            userId: userId.toString(),
-            amountCents: amountCents,
-            amountDollars: (amountCents / 100).toFixed(2),
-            paymentMethod: resolvedMethodType,
-            paymentMethodId: paymentMethodId.toString(),
-            status: 'pending',
-            requestedAt: new Date().toISOString(),
-            estimatedPayoutDate: estimatedPayoutDate.toISOString(),
-            message: `Your payout request of $${(amountCents / 100).toFixed(2)} has been submitted for processing`,
-          },
-        });
-      } catch (serviceError) {
-        // H-2: a balance shortfall is a clean 409, not a 500. The allocator
-        // returns the true claimable figure so the message matches the dashboard.
-        if (serviceError.code === 'INSUFFICIENT_ALLOCATABLE') {
-          winstonLogger.info('requestSharePayout: insufficient allocatable balance', {
-            userId,
-            allocatableCents: serviceError.allocatable_cents,
-          });
-          return res.status(409).json({
-            success: false,
-            code: 'INSUFFICIENT_ALLOCATABLE',
-            message: serviceError.message,
-            allocatableCents: serviceError.allocatable_cents,
-            allocatableDollars: ((serviceError.allocatable_cents || 0) / 100).toFixed(2),
-          });
-        }
-
-        winstonLogger.error('❌ requestSharePayout: Service error', {
-          userId,
-          error: serviceError.message,
-          stack: serviceError.stack,
-        });
-
-        return res.status(500).json({
-          success: false,
-          message: 'Failed to create payout request',
-          error: serviceError.message,
-        });
-      }
     } catch (error) {
-      const winstonLogger = require('../utils/winstonLogger');
-      winstonLogger.error('❌ ShareController.requestSharePayout error', {
-        userId: req.user?._id,
-        error: error.message,
-        stack: error.stack,
-      });
-
-      return res.status(500).json({
-        success: false,
-        message: 'Failed to process payout request',
-        error: error.message,
-      });
+      if (error.code === 'INSUFFICIENT_ALLOCATABLE') return no(409, error.code, error.message, { allocatableCents: error.allocatable_cents });
+      require('../utils/winstonLogger').error('requestSharePayout failed', { error: error.message, stack: error.stack });
+      return no(500, 'SOMETHING_WENT_WRONG', 'Your request wasn’t sent. Try again in a moment.');
     }
   }
 

@@ -49,6 +49,13 @@ const MIN_GRANT_AMOUNT_CENTS = 500;
 const MAX_GRANT_AMOUNT_CENTS = 50000; // $500.00
 
 class UpgradePortalService {
+  /** Requests still waiting, leaving out campaigns that have ended or been taken down. */
+  static async _waiting() {
+    const open = { status: 'open', expires_at: { $gt: new Date() } };
+    const live = await Campaign.distinct('_id', { _id: { $in: await UpgradeRequest.distinct('campaign_id', open) }, status: { $in: ['active', 'paused'] }, is_deleted: { $ne: true } });
+    return { ...open, campaign_id: { $in: live } };
+  }
+
   // ── Public portal view ────────────────────────────────────────────────
 
   /**
@@ -61,8 +68,7 @@ class UpgradePortalService {
     const reserved_cents = wallet.reserved_cents || 0;
     const available_cents = Math.max(0, balance_cents - reserved_cents);
 
-    const now = new Date();
-    const openQuery = { status: 'open', expires_at: { $gt: now } };
+    const openQuery = await this._waiting();
     const [queueCount, queueFunded, queue] = await Promise.all([
       UpgradeRequest.countDocuments(openQuery),
       UpgradeRequest.countDocuments({ ...openQuery, pool_funded: true }),
@@ -314,8 +320,7 @@ class UpgradePortalService {
    * queue so the number lines up with what the portal shows.
    */
   static async getMyQueuePosition({ ownerId }) {
-    const now = new Date();
-    const openQuery = { status: 'open', expires_at: { $gt: now } };
+    const openQuery = await this._waiting();
     const [mine, allOpen] = await Promise.all([
       UpgradeRequest.find({ ...openQuery, owner_id: ownerId })
         .sort({ is_veteran: -1, created_at: 1 })

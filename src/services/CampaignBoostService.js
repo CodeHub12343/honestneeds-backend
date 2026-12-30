@@ -26,6 +26,7 @@
  * concurrent double-submits cannot race.
  */
 
+const { hideAddress } = require('../utils/visitor');
 const crypto = require('crypto');
 
 const Campaign = require('../models/Campaign');
@@ -225,7 +226,7 @@ class CampaignBoostService {
         trust_weight: weight,
         score_contribution: scoreContribution,
         suppressed_reason: countsTowardScore ? null : reason,
-        ip_hash: this.hash(req?.ip || req?.headers?.['x-forwarded-for']),
+        ip_hash: hideAddress(req?.ip) || null,
         user_agent_hash: this.hash(req?.headers?.['user-agent']),
         boost_day: CampaignSupportBoost.dayKey(now),
       });

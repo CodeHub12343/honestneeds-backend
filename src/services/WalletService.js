@@ -82,7 +82,7 @@ class WalletService {
       const monthlyStats = await Transaction.aggregate([
         {
           $match: {
-            user_id: { $eq: require('mongoose').Types.ObjectId(userId) },
+            user_id: { $eq: new (require('mongoose').Types.ObjectId)(userId) },
             created_at: { $gte: startOfMonth },
             type: 'share_reward'
           }
@@ -269,7 +269,7 @@ class WalletService {
       const earnings = await Transaction.aggregate([
         {
           $match: {
-            user_id: { $eq: require('mongoose').Types.ObjectId(userId) },
+            user_id: { $eq: new (require('mongoose').Types.ObjectId)(userId) },
             created_at: { $gte: startDate },
             type: 'share_reward'
           }

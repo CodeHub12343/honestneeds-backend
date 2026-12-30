@@ -541,6 +541,9 @@ class BoostController {
         data: status,
       });
     } catch (error) {
+      if (error?.code === 'resource_missing') {
+        return res.status(404).json({ success: false, message: 'We couldn’t find that payment.' });
+      }
       winstonLogger.error('Error getting session status', {
         error: error.message,
         sessionId: req.params.session_id,

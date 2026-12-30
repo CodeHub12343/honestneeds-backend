@@ -13,8 +13,8 @@ const winstonLogger = require('../utils/winstonLogger');
 // Configuration
 const UPLOAD_CONFIG = {
   MAX_FILE_SIZE: 10 * 1024 * 1024, // 10MB
-  ALLOWED_MIMES: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'],
-  ALLOWED_EXTENSIONS: ['.jpg', '.jpeg', '.png', '.gif', '.webp'],
+  ALLOWED_MIMES: ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/heic', 'image/heif'],
+  ALLOWED_EXTENSIONS: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic', '.heif'],
   FIELD_NAME: 'image',
 };
 
@@ -64,7 +64,9 @@ const extractFieldname = (disposition) => {
  */
 const validateImageFile = (filename, mimetype, fileSize) => {
   if (!filename) return false;
-  if (!UPLOAD_CONFIG.ALLOWED_MIMES.includes(mimetype)) {
+  // Windows doesn't know what an iPhone HEIC photo is, so it arrives unnamed
+  const unnamedHeic = /\.hei[cf]$/i.test(filename) && ['application/octet-stream', ''].includes(mimetype);
+  if (!unnamedHeic && !UPLOAD_CONFIG.ALLOWED_MIMES.includes(mimetype)) {
     winstonLogger.warn(`Invalid MIME type: ${mimetype}`);
     return false;
   }
@@ -87,7 +89,9 @@ const validateImageFile = (filename, mimetype, fileSize) => {
  * Parse multipart form data from request buffer
  * Returns: { fields: { key: value }, file: { fieldname, filename, mimetype, data, size } }
  */
-const parseMultipartData = (buffer, boundary) => {
+const isPaper = (filename, data) => /\.pdf$/i.test(filename) && data.subarray(0, 5).toString() === '%PDF-';
+
+const parseMultipartData = (buffer, boundary, allowPdf = false) => {
   const fields = {};
   let file = null;
 
@@ -128,7 +132,11 @@ const parseMultipartData = (buffer, boundary) => {
       const mimetype = headers['content-type'] || 'application/octet-stream';
 
       // Validate file
-      if (fieldname === UPLOAD_CONFIG.FIELD_NAME && validateImageFile(filename, mimetype, contentBuffer.length)) {
+      if (fieldname === UPLOAD_CONFIG.FIELD_NAME && filename && contentBuffer.length) {
+        // Say why, rather than carrying on as if no photo had been added
+        if (!(allowPdf && isPaper(filename, contentBuffer)) && !validateImageFile(filename, mimetype, contentBuffer.length)) {
+          throw new Error(`That file isn’t ${allowPdf ? 'one we can use. Choose a PDF, JPG, PNG' : 'a photo we can use. Choose a JPG, PNG'}, WebP or HEIC`);
+        }
         file = {
           fieldname,
           filename,
@@ -155,7 +163,7 @@ const parseMultipartData = (buffer, boundary) => {
  * @param {object} req - Express request object
  * @param {number} maxFileSize - Maximum file size in bytes
  */
-const parseMultipartFormData = (req, maxFileSize = 10 * 1024 * 1024) => {
+const parseMultipartFormData = (req, maxFileSize = 10 * 1024 * 1024, allowPdf = false) => {
   return new Promise((resolve, reject) => {
     const contentType = req.headers['content-type'] || '';
 
@@ -170,20 +178,32 @@ const parseMultipartFormData = (req, maxFileSize = 10 * 1024 * 1024) => {
     }
 
     let data = Buffer.alloc(0);
+    let received = 0;
+    let tooBig = false;
 
     req.on('data', (chunk) => {
+      received += chunk.length;
+      // Let the rest of an oversized photo go by unread: a connection left half
+      // finished holds up whatever is sent on it next. There is an end to that too.
+      if (tooBig) {
+        if (received > maxFileSize * 10) req.destroy();
+        return;
+      }
       data = Buffer.concat([data, chunk]);
 
       // Safety check: prevent memory exhaustion
-      if (data.length > maxFileSize) {
-        req.pause();
-        reject(new Error(`File size exceeds ${maxFileSize / 1024 / 1024}MB limit`));
+      // (a little over, for the form around the photo)
+      if (data.length > maxFileSize + 256 * 1024) {
+        tooBig = true;
+        data = Buffer.alloc(0);
+        reject(new Error(`That ${allowPdf ? 'file' : 'photo'} is over ${maxFileSize / 1024 / 1024} MB. Choose a smaller one`));
       }
     });
 
     req.on('end', () => {
+      if (tooBig) return;
       try {
-        const parsed = parseMultipartData(data, boundary);
+        const parsed = parseMultipartData(data, boundary, allowPdf);
         resolve(parsed);
       } catch (error) {
         reject(error);
@@ -243,6 +263,8 @@ const createUploadMiddleware = (options = {}) => {
 
           const cloudinaryResult = await uploadToCloudinary(file.data, file.filename, {
             folder: config.folder,
+            // Browsers can't show iPhone HEIC photos, so keep a JPG instead
+            ...(/\.hei[cf]$/i.test(file.filename) && { format: 'jpg' }),
           });
 
           // Attach Cloudinary info to request
@@ -279,9 +301,8 @@ const createUploadMiddleware = (options = {}) => {
           // IMPORTANT: Fail the request - don't silently ignore Cloudinary errors
           return res.status(500).json({
             success: false,
-            error: 'Cloudinary image upload failed',
-            details: uploadError.message,
-            code: 'CLOUDINARY_ERROR',
+            message: 'We couldn’t save that photo. Try again in a minute',
+            error: { code: 'CLOUDINARY_ERROR', message: 'We couldn’t save that photo. Try again in a minute' },
           });
         }
       }
@@ -295,12 +316,21 @@ const createUploadMiddleware = (options = {}) => {
 
       return res.status(400).json({
         success: false,
-        error: 'File upload failed',
-        details: error.message,
-        code: 'UPLOAD_FAILED',
+        message: error.message,
+        error: { code: 'UPLOAD_FAILED', message: error.message },
       });
     }
   };
+};
+
+/** Reads one PDF or photo into memory as `req.paper`, for papers that are kept privately. */
+const readPaper = async (req, res, next) => {
+  try {
+    req.paper = (await parseMultipartFormData(req, UPLOAD_CONFIG.MAX_FILE_SIZE, true)).file;
+    next();
+  } catch (error) {
+    res.status(400).json({ success: false, message: error.message, error: { code: 'UPLOAD_FAILED', message: error.message } });
+  }
 };
 
 /**
@@ -310,3 +340,4 @@ const uploadMiddleware = createUploadMiddleware({ folder: 'honestneed/campaigns'
 
 module.exports = uploadMiddleware;
 module.exports.createUploadMiddleware = createUploadMiddleware;
+module.exports.readPaper = readPaper;

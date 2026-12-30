@@ -14,6 +14,8 @@ const FeatureFlagService = require('./FeatureFlagService');
 const PersonaService = require('./identity/PersonaService');
 const AuditLogger = require('./AuditLogger');
 const winstonLogger = require('../utils/winstonLogger');
+const { emailReady, sendEmailCheck } = require('../utils/emailService');
+const siteUrl = require('../utils/siteUrl');
 
 class VerificationError extends Error {
   constructor(message, statusCode = 400, code = 'VERIFICATION_ERROR') {
@@ -37,6 +39,7 @@ const TRUST_WEIGHTS = {
 const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60s between sends
 const OTP_MAX_ATTEMPTS = 5;
+const EMAIL_LINK_TTL_MS = 24 * 60 * 60 * 1000;
 const ASSET_RETENTION_DAYS = 90;
 
 class VerificationService {
@@ -73,22 +76,59 @@ class VerificationService {
   }
 
   /**
-   * Sync the email_verified badge from the legacy `verified` flag (and/or an
-   * explicit verification event). Recomputes trust + completion.
+   * Email a link that proves the address is theirs.
    * @param {string} userId
-   * @param {boolean} [verified=true]
+   * @param {string} [from] - the site they are using, checked against ours
    */
-  static async markEmailVerified(userId, verified = true) {
+  static async sendEmailLink(userId, from) {
     const user = await User.findById(userId);
     if (!user || user.deleted_at) throw new VerificationError('User not found', 404, 'USER_NOT_FOUND');
+    if (user.verification_badges.email_verified) return { already_verified: true, sent: false };
+    if (!(await emailReady())) {
+      throw new VerificationError('We can’t send emails yet, so this check isn’t available', 503, 'EMAIL_NOT_CONFIGURED');
+    }
+    // The link lasts a day, so its end time also says when the last one was sent.
+    const sentAt = user.verification_token_expires ? user.verification_token_expires.getTime() - EMAIL_LINK_TTL_MS : 0;
+    if (Date.now() - sentAt < OTP_RESEND_COOLDOWN_MS) {
+      throw new VerificationError('We just sent one. Wait a minute before asking again', 429, 'EMAIL_COOLDOWN');
+    }
 
-    user.verified = verified;
-    user.verification_badges.email_verified = verified;
+    const token = crypto.randomBytes(32).toString('hex');
+    user.verification_token = this.hashLink(token);
+    user.verification_token_expires = new Date(Date.now() + EMAIL_LINK_TTL_MS);
+    await user.save();
+    try {
+      await sendEmailCheck(user.email, user.first_name || user.display_name, `${siteUrl(from)}/verify/email/${token}`);
+    } catch (error) {
+      winstonLogger.error('Email check could not be sent', { userId: String(userId), error: error.message });
+      user.verification_token = null;
+      user.verification_token_expires = null;
+      await user.save();
+      throw new VerificationError('We couldn’t send that email. Try again in a few minutes', 502, 'EMAIL_SEND_FAILED');
+    }
+    return { sent: true, already_verified: false };
+  }
+
+  /** @private */
+  static hashLink(token) {
+    return crypto.createHash('sha256').update(String(token)).digest('hex');
+  }
+
+  /** The emailed link was opened. Works on any device, logged in or not. */
+  static async confirmEmailLink(token) {
+    const user =
+      typeof token === 'string' && token.length >= 32
+        ? await User.findOne({ verification_token: this.hashLink(token), verification_token_expires: { $gt: new Date() }, deleted_at: null })
+        : null;
+    if (!user) throw new VerificationError('This link has been used or has run out', 400, 'INVALID_LINK');
+
+    user.verified = true;
+    user.verification_badges.email_verified = true;
+    // Kept until it runs out: email apps often open links before the person does.
     this.recomputeTrustScore(user);
     user.recomputeProfileCompletion();
     await user.save();
-
-    return { email_verified: verified, trust_score: user.trust_score };
+    return { email_verified: true };
   }
 
   /**
@@ -101,6 +141,12 @@ class VerificationService {
    * @returns {Promise<Object>}
    */
   static async sendPhoneCode(userId, phone = null) {
+    // No text message provider is connected yet. Never say a code is on its way
+    // when it isn't; outside production the code is handed back for testing.
+    if (process.env.NODE_ENV === 'production') {
+      throw new VerificationError('We can’t send text messages yet, so this check isn’t available', 503, 'SMS_NOT_CONFIGURED');
+    }
+
     const user = await User.findById(userId);
     if (!user || user.deleted_at) throw new VerificationError('User not found', 404, 'USER_NOT_FOUND');
 
@@ -111,6 +157,7 @@ class VerificationService {
       user.phone = phone.trim();
       user.phone_verified = false;
       user.verification_badges.phone_verified = false;
+      this.recomputeTrustScore(user);
     }
 
     if (!user.phone) {
@@ -202,6 +249,16 @@ class VerificationService {
     if (!assets.front?.url || !assets.selfie?.url) {
       throw new VerificationError('Document image and selfie are required', 400, 'MISSING_ASSETS');
     }
+    // Only photos that were uploaded here, not links to anything else.
+    const ours = `https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME}/`;
+    const uploaded = (a) => String(a.url).startsWith(ours) && /^honestneed\/identity\/[\w-]+$/.test(a.public_id || '') && a.url.includes(a.public_id);
+    if (![assets.front, assets.selfie, assets.back].filter((a) => a?.url).every(uploaded)) {
+      throw new VerificationError('Please add your photos again', 400, 'INVALID_ASSETS');
+    }
+    const wanted = tier === 'premium' ? 'premium' : 'basic';
+    if (user.verification_badges?.identity_verified && (user.identity_tier === wanted || user.identity_tier === 'premium')) {
+      throw new VerificationError('Your identity is already verified', 409, 'ALREADY_VERIFIED');
+    }
 
     // Block duplicate in-flight submissions.
     const existingPending = await IdentityVerification.findOne({ user_id: userId, status: 'pending' });
@@ -222,7 +279,8 @@ class VerificationService {
       status: 'pending',
     });
 
-    user.verification_status = 'pending';
+    // Someone already verified who asks for the fuller check stays verified meanwhile
+    if (!user.verification_badges?.identity_verified) user.verification_status = 'pending';
     await user.save();
 
     winstonLogger.info('🪪 Identity verification submitted', {
@@ -245,46 +303,45 @@ class VerificationService {
    * @param {string} [params.rejectionReason]
    * @returns {Promise<Object>}
    */
-  static async reviewIdentity({ submissionId, reviewerId, decision, notes = null, rejectionReason = null }) {
+  static async reviewIdentity({ submissionId, reviewerId, decision, notes = null, rejectionReason = null, tier = null }) {
     const submission = await IdentityVerification.findById(submissionId);
     if (!submission) throw new VerificationError('Submission not found', 404, 'SUBMISSION_NOT_FOUND');
-    if (submission.status !== 'pending') {
-      throw new VerificationError('Submission already reviewed', 409, 'ALREADY_REVIEWED');
+    if (!['approve', 'reject', 'needs_more_info'].includes(decision)) {
+      throw new VerificationError('Invalid decision', 400, 'INVALID_DECISION');
     }
-
+    const status = { approve: 'approved', reject: 'rejected', needs_more_info: 'needs_more_info' }[decision];
+    if (submission.status === status) throw new VerificationError('That’s already been decided', 409, 'ALREADY_REVIEWED');
+    if (submission.assets_purged) {
+      throw new VerificationError('These photos have been deleted. Ask the member to send new ones', 409, 'PHOTOS_DELETED');
+    }
     const user = await User.findById(submission.user_id);
     if (!user) throw new VerificationError('User not found', 404, 'USER_NOT_FOUND');
 
+    submission.status = status;
     submission.reviewer_id = reviewerId;
     submission.review_notes = notes;
     submission.reviewed_at = new Date();
-
-    if (decision === 'approve') {
-      submission.status = 'approved';
-      submission.purge_after = new Date(Date.now() + ASSET_RETENTION_DAYS * 24 * 60 * 60 * 1000);
-
-      user.verification_status = 'verified';
-      user.identity_tier = submission.tier;
-      user.verification_badges.identity_verified = true;
-      this.recomputeTrustScore(user);
-      user.recomputeProfileCompletion();
-      await user.save();
-
-      // Reward verified users (best-effort).
-      GamificationService.awardForAction(user._id, 'verify_identity').catch(() => {});
-    } else if (decision === 'reject') {
-      submission.status = 'rejected';
-      submission.rejection_reason = rejectionReason || 'Did not meet verification requirements';
-      user.verification_status = 'rejected';
-      user.verification_notes = submission.rejection_reason;
-      await user.save();
-    } else if (decision === 'needs_more_info') {
-      submission.status = 'needs_more_info';
-    } else {
-      throw new VerificationError('Invalid decision', 400, 'INVALID_DECISION');
-    }
-
+    // The pictures have done their job, whatever was decided
+    submission.purge_after = new Date(Date.now() + ASSET_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+    submission.rejection_reason = decision === 'reject' ? rejectionReason || 'We couldn’t match these photos' : null;
+    if (decision === 'approve' && ['basic', 'premium'].includes(tier)) submission.tier = tier;
     await submission.save();
+
+    // What they are now rests on every check they've passed, not just this one
+    const passed = await IdentityVerification.find({ user_id: user._id, status: 'approved' }).select('tier').lean();
+    const verified = passed.length > 0;
+    user.verification_badges.identity_verified = verified;
+    user.identity_tier = !verified ? null : passed.some((x) => x.tier === 'premium') ? 'premium' : 'basic';
+    user.verification_status = verified ? 'verified' : decision === 'reject' ? 'rejected' : 'unverified';
+    user.verification_notes = submission.rejection_reason || notes || null;
+    this.recomputeTrustScore(user);
+    user.recomputeProfileCompletion();
+    await user.save();
+
+    if (decision === 'approve') GamificationService.awardForAction(user._id, 'verify_identity').catch(() => {});
+    require('./NotificationDispatcher')
+      .notify({ userId: user._id, type: `identity_${status}`, data: { reason: submission.rejection_reason || notes || '' } })
+      .catch((error) => winstonLogger.warn('Could not tell a member about their ID check', { error: error.message }));
 
     winstonLogger.info('🪪 Identity verification reviewed', {
       submissionId: submission._id.toString(),
@@ -611,7 +668,7 @@ VerificationService.handlePersonaWebhook = async function handlePersonaWebhook(p
     } else if (nextStatus === 'rejected') {
       const user = await User.findById(submission.user_id);
       if (user) {
-        user.verification_status = 'unverified';
+        if (!user.verification_badges?.identity_verified) user.verification_status = 'rejected';
         await user.save();
       }
     } else if (nextStatus === 'needs_more_info') {

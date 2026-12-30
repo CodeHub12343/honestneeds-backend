@@ -5,7 +5,14 @@ const VolunteerProfile = require('../models/VolunteerProfile');
 const VolunteerAssignment = require('../models/VolunteerAssignment');
 const Campaign = require('../models/Campaign');
 const User = require('../models/User');
+const VolunteerHourLog = require('../models/VolunteerHourLog');
 const NotificationDispatcher = require('./NotificationDispatcher');
+const VolunteerProgramService = require('./VolunteerProgramService');
+const { VOLUNTEER_XP } = require('../config/volunteerProgram');
+
+/** An error whose message is meant for the person using the site. */
+const fail = (message, statusCode = 400, code = 'VOLUNTEER_ERROR') => Object.assign(new Error(message), { statusCode, code });
+const same = (a, b) => String(a?._id ?? a) === String(b);
 
 /**
  * Volunteer Service
@@ -13,88 +20,61 @@ const NotificationDispatcher = require('./NotificationDispatcher');
  */
 class VolunteerService {
   /**
-   * Create a new volunteer offer
-   * @param {String} volunteerId - User ID of volunteer
-   * @param {String} campaignId - Campaign ID
-   * @param {Object} offerData - Offer details
-   * @returns {Promise<VolunteerOffer>}
+   * Someone offers their time or skills to a campaign.
    */
-  async createOffer(volunteerId, campaignId, offerData) {
-    try {
-      // Verify campaign exists
-      const campaign = await Campaign.findById(campaignId);
-      if (!campaign) {
-        const error = new Error('Campaign not found');
-        error.statusCode = 404;
-        error.code = 'CAMPAIGN_NOT_FOUND';
-        throw error;
-      }
+  async createOffer(volunteerId, campaignId, data) {
+    const campaign = await Campaign.findById(campaignId).select('title creator_id status is_deleted').lean();
+    if (!campaign || campaign.is_deleted || campaign.status === 'draft') throw fail('We couldn’t find that campaign', 404, 'CAMPAIGN_NOT_FOUND');
+    if (same(campaign.creator_id, volunteerId)) throw fail('This is your own campaign', 400, 'OWN_CAMPAIGN');
+    if (campaign.status !== 'active') throw fail('This campaign isn’t taking offers of help right now', 409, 'NOT_ACTIVE');
 
-      // Verify volunteer exists
-      const volunteer = await User.findById(volunteerId);
-      if (!volunteer) {
-        const error = new Error('Volunteer not found');
-        error.statusCode = 404;
-        error.code = 'USER_NOT_FOUND';
-        throw error;
-      }
-
-      // Check for duplicate pending offers
-      const existingOffer = await VolunteerOffer.findOne({
-        volunteer_id: volunteerId,
-        campaign_id: campaignId,
-        status: 'pending',
-      });
-      if (existingOffer) {
-        const error = new Error('Already submitted offer for this campaign');
-        error.statusCode = 409;
-        error.code = 'DUPLICATE_OFFER';
-        throw error;
-      }
-
-      // Create offer
-      const offer = new VolunteerOffer({
-        volunteer_id: volunteerId,
-        campaign_id: campaignId,
-        creator_id: campaign.creator_id,
-        offer_type: offerData.offerType,
-        title: offerData.title,
-        description: offerData.description,
-        skills: offerData.skills || [],
-        availability: {
-          start_date: new Date(offerData.availabilityStartDate),
-          end_date: new Date(offerData.availabilityEndDate),
-          hours_per_week: offerData.hoursPerWeek,
-          flexible: offerData.flexible || false,
-        },
-        estimated_hours: offerData.estimatedHours,
-        experience_level: offerData.experienceLevel,
-        is_certified: offerData.isCertified || false,
-        certification_details: offerData.certificationDetails,
-        contact_details: {
-          email: offerData.contactEmail,
-          phone: offerData.contactPhone,
-        },
-      });
-
-      await offer.save();
-
-      logger.info('Volunteer offer created', {
-        offerId: offer._id.toString(),
-        volunteerId,
-        campaignId,
-        offerType: offerData.offerType,
-      });
-
-      return offer;
-    } catch (error) {
-      logger.error('Error creating volunteer offer', {
-        volunteerId,
-        campaignId,
-        error: error.message,
-      });
-      throw error;
+    const already = await VolunteerOffer.findOne({
+      volunteer_id: volunteerId,
+      campaign_id: campaignId,
+      deleted_at: null,
+      $or: [{ status: 'accepted' }, { status: 'pending', expires_at: { $gt: new Date() } }],
+    }).select('status');
+    if (already) {
+      throw fail(already.status === 'accepted' ? 'They’ve already accepted your help' : 'You’ve already offered to help. They haven’t answered yet.', 409, 'DUPLICATE_OFFER');
     }
+
+    const offer = await VolunteerOffer.create({
+      volunteer_id: volunteerId,
+      campaign_id: campaignId,
+      creator_id: campaign.creator_id,
+      offer_type: data.offerType,
+      title: data.title,
+      description: data.description,
+      skills: data.skills || [],
+      availability: {
+        start_date: new Date(data.availabilityStartDate),
+        end_date: new Date(data.availabilityEndDate),
+        hours_per_week: data.hoursPerWeek,
+        flexible: data.flexible || false,
+      },
+      estimated_hours: data.estimatedHours,
+      experience_level: data.experienceLevel,
+      is_certified: data.isCertified || false,
+      certification_details: data.certificationDetails,
+      contact_details: { email: data.contactEmail, phone: data.contactPhone },
+    });
+    this._tellAboutOffer(offer, campaign.creator_id, 'volunteer_request', campaign);
+    return offer;
+  }
+
+  _tellAboutOffer(offer, userId, type, campaign, extra = {}) {
+    Promise.all([
+      this._userDisplayName(offer.volunteer_id, 'Someone'),
+      campaign || Campaign.findById(offer.campaign_id).select('title').lean(),
+    ])
+      .then(([actor_name, c]) =>
+        NotificationDispatcher.notify({
+          userId,
+          type,
+          data: { actor_name, campaign_id: offer.campaign_id, campaign_title: c?.title, offer_title: offer.title, ...extra },
+        })
+      )
+      .catch((err) => logger.warn('Offer notification failed', { type, error: err.message }));
   }
 
   /**
@@ -136,11 +116,9 @@ class VolunteerService {
       throw error;
     }
     if (!volunteer.isAvailable()) {
-      const error = new Error('Volunteer is not available for assignments');
-      error.statusCode = 409;
-      error.code = 'VOLUNTEER_UNAVAILABLE';
-      throw error;
+      throw fail('This volunteer isn’t taking invitations right now', 409, 'VOLUNTEER_UNAVAILABLE');
     }
+    if (same(volunteer.user_id, creator_id)) throw fail('You can’t invite yourself', 400, 'OWN_PROFILE');
 
     // 2. Campaign must exist and be owned by the requester (you can only invite
     //    volunteers to your own campaign).
@@ -157,6 +135,9 @@ class VolunteerService {
       error.code = 'NOT_CAMPAIGN_OWNER';
       throw error;
     }
+    if (campaign.is_deleted || !['active', 'paused'].includes(campaign.status)) {
+      throw fail('Choose a campaign that’s still running', 409, 'NOT_ACTIVE');
+    }
 
     // 3. Avoid duplicate open invites for the same volunteer + campaign.
     const existing = await VolunteerAssignment.findOne({
@@ -166,7 +147,7 @@ class VolunteerService {
       deleted_at: null,
     });
     if (existing) {
-      const error = new Error('An active assignment already exists for this volunteer on this campaign');
+      const error = new Error('You’ve already invited them to this campaign');
       error.statusCode = 409;
       error.code = 'DUPLICATE_ASSIGNMENT';
       throw error;
@@ -249,23 +230,11 @@ class VolunteerService {
    * Sync an embedded assignment record on the volunteer profile.
    * @private
    */
-  async _syncProfileAssignment(volunteerId, assignmentId, patch, totals = {}) {
+  async _syncProfileAssignment(volunteerId, assignmentId, patch) {
     try {
-      const profile = await VolunteerProfile.findById(volunteerId);
-      if (!profile) return;
-      const sub = profile.assignments.find(
-        (a) => a.assignment_id && a.assignment_id.toString() === assignmentId.toString()
-      );
-      if (sub) {
-        Object.assign(sub, patch);
-      }
-      if (typeof totals.add_hours === 'number') {
-        profile.total_hours = (profile.total_hours || 0) + totals.add_hours;
-      }
-      if (totals.increment_assignments) {
-        profile.total_assignments = (profile.total_assignments || 0) + 1;
-      }
-      await profile.save();
+      // One database step, so it can't overwrite hours approved at the same moment.
+      const set = Object.fromEntries(Object.entries(patch).map(([k, v]) => [`assignments.$[a].${k}`, v]));
+      await VolunteerProfile.updateOne({ _id: volunteerId }, { $set: set }, { arrayFilters: [{ 'a.assignment_id': new mongoose.Types.ObjectId(String(assignmentId)) }] });
     } catch (err) {
       logger.warn('Failed to sync embedded assignment on volunteer profile', {
         volunteerId,
@@ -279,6 +248,23 @@ class VolunteerService {
    * Resolve a display name for a user id (best-effort).
    * @private
    */
+  /** Move an invitation on, only if it's still where we expect it. */
+  async _move(assignmentId, volunteerId, from, set) {
+    const assignment = await VolunteerAssignment.findOneAndUpdate(
+      { _id: assignmentId, volunteer_id: volunteerId, deleted_at: null, status: { $in: from } },
+      { $set: set },
+      { new: true, runValidators: true }
+    );
+    if (assignment) return assignment;
+    const found = await this._getAssignmentOr404(assignmentId);
+    if (!same(found.volunteer_id, volunteerId)) throw fail('That invitation was sent to someone else', 403, 'FORBIDDEN');
+    throw fail(
+      { requested: 'Say yes to this invitation first', completed: 'This job is already finished', rejected: 'You’ve already turned this down', cancelled: 'This invitation was cancelled' }[found.status] || 'You’ve already said yes to this',
+      409,
+      'INVALID_STATUS'
+    );
+  }
+
   async _userDisplayName(userId, fallback = 'Someone') {
     try {
       const user = await User.findById(userId).select('display_name username').lean();
@@ -340,13 +326,7 @@ class VolunteerService {
    * @param {String} volunteerId - VolunteerProfile _id (already ownership-checked by controller)
    */
   async acceptAssignment(assignmentId, volunteerId) {
-    const assignment = await this._getAssignmentOr404(assignmentId);
-    if (assignment.volunteer_id.toString() !== volunteerId.toString()) {
-      const error = new Error('Unauthorized to accept this assignment');
-      error.statusCode = 403;
-      throw error;
-    }
-    await assignment.accept(); // throws "Cannot accept assignment in X status" if not requested
+    const assignment = await this._move(assignmentId, volunteerId, ['requested'], { status: 'accepted', 'timestamps_detailed.accepted_at': new Date() });
     await this._syncProfileAssignment(volunteerId, assignmentId, {
       status: 'accepted',
       started_date: new Date(),
@@ -414,13 +394,7 @@ class VolunteerService {
    * @param {String} [reason]
    */
   async declineAssignment(assignmentId, volunteerId, reason) {
-    const assignment = await this._getAssignmentOr404(assignmentId);
-    if (assignment.volunteer_id.toString() !== volunteerId.toString()) {
-      const error = new Error('Unauthorized to decline this assignment');
-      error.statusCode = 403;
-      throw error;
-    }
-    await assignment.reject(reason || 'Declined by volunteer'); // throws if not 'requested'
+    const assignment = await this._move(assignmentId, volunteerId, ['requested'], { status: 'rejected', rejection_reason: String(reason || 'Declined by volunteer').slice(0, 500) });
     await this._syncProfileAssignment(volunteerId, assignmentId, { status: 'cancelled' });
     logger.info('Volunteer assignment declined', { assignmentId, volunteerId });
     await this._notifyCreator(assignment, 'volunteer_assignment_declined', { reason: reason || undefined });
@@ -436,25 +410,29 @@ class VolunteerService {
    * @param {String} [notes]
    */
   async completeAssignment(assignmentId, volunteerId, hours, notes) {
-    const assignment = await this._getAssignmentOr404(assignmentId);
-    if (assignment.volunteer_id.toString() !== volunteerId.toString()) {
-      const error = new Error('Unauthorized to complete this assignment');
-      error.statusCode = 403;
-      throw error;
-    }
     const numHours = Number(hours);
-    if (Number.isNaN(numHours) || numHours < 0) {
-      const error = new Error('Hours cannot be negative');
-      error.statusCode = 400;
-      throw error;
-    }
-    await assignment.complete(numHours, notes); // throws "Cannot complete..." if wrong status
-    await this._syncProfileAssignment(
-      volunteerId,
-      assignmentId,
-      { status: 'completed', hours_logged: numHours, completed_date: new Date() },
-      { add_hours: numHours, increment_assignments: true }
-    );
+    if (!(numHours >= 0.25 && numHours <= 300)) throw fail('Enter the hours it took, between a quarter of an hour and 300', 400, 'VALIDATION_ERROR');
+    if (notes && String(notes).length > 1000) throw fail('Keep your note under 1,000 characters', 400, 'VALIDATION_ERROR');
+    const assignment = await this._move(assignmentId, volunteerId, ['accepted', 'in_progress'], {
+      status: 'completed',
+      actual_hours: numHours,
+      completion_notes: notes,
+      'timestamps_detailed.completed_at': new Date(),
+    });
+    await this._syncProfileAssignment(volunteerId, assignmentId, { status: 'completed', hours_logged: numHours, completed_date: new Date() });
+    const profile = await VolunteerProgramService.credit(volunteerId, { xp: VOLUNTEER_XP.assignment_completed, inc: { total_assignments: 1 } });
+    // The time counts once the organizer says it's right, like any other hours.
+    await VolunteerHourLog.create({
+      volunteer_id: profile.user_id,
+      volunteer_profile_id: volunteerId,
+      source: 'assignment',
+      assignment_id: assignment._id,
+      whole_job: true,
+      campaign_id: assignment.campaign_id,
+      hours: numHours,
+      activity_date: new Date(),
+      description: [assignment.title, notes].filter(Boolean).join(': ').slice(0, 2000),
+    });
     logger.info('Volunteer assignment completed', { assignmentId, volunteerId, hours: numHours });
     await this._notifyCreator(assignment, 'volunteer_assignment_completed', { hours: numHours });
     return assignment;
@@ -469,19 +447,19 @@ class VolunteerService {
    * @param {String} [comment]
    */
   async addAssignmentReview(assignmentId, creatorId, rating, comment) {
-    const assignment = await this._getAssignmentOr404(assignmentId);
-    if (assignment.creator_id.toString() !== creatorId.toString()) {
-      const error = new Error('Unauthorized to review this assignment');
-      error.statusCode = 403;
-      throw error;
-    }
     const numRating = Number(rating);
-    if (Number.isNaN(numRating) || numRating < 1 || numRating > 5) {
-      const error = new Error('Rating must be between 1 and 5');
-      error.statusCode = 400;
-      throw error;
+    if (!(numRating >= 1 && numRating <= 5)) throw fail('Choose between 1 and 5 stars', 400, 'VALIDATION_ERROR');
+    if (comment && String(comment).length > 500) throw fail('Keep your review under 500 characters', 400, 'VALIDATION_ERROR');
+    const assignment = await VolunteerAssignment.findOneAndUpdate(
+      { _id: assignmentId, creator_id: creatorId, status: 'completed', 'review.rating': null, deleted_at: null },
+      { $set: { review: { rating: numRating, comment, reviewed_at: new Date() }, 'timestamps_detailed.reviewed_at': new Date() } },
+      { new: true, runValidators: true }
+    );
+    if (!assignment) {
+      const found = await this._getAssignmentOr404(assignmentId);
+      if (!same(found.creator_id, creatorId)) throw fail('Only the person who invited them can review this', 403, 'FORBIDDEN');
+      throw fail(found.status === 'completed' ? 'You’ve already reviewed this' : 'You can leave a review once the job is finished', 409, 'INVALID_STATUS');
     }
-    await assignment.addReview(numRating, comment); // throws "Can only review completed assignments"
 
     // Mirror onto the profile + recompute average rating.
     try {
@@ -493,6 +471,7 @@ class VolunteerService {
           rating: numRating,
           comment,
         });
+        await VolunteerProgramService.credit(profile._id, {});
       }
     } catch (err) {
       logger.warn('Failed to mirror assignment review onto profile', {
@@ -633,7 +612,8 @@ class VolunteerService {
 
       const [data, total] = await Promise.all([
         VolunteerOffer.find(query)
-          .populate('volunteer_id', 'display_name email profile_picture')
+          .populate('volunteer_id', 'display_name username profile_picture')
+          .populate('campaign_id', 'title')
           .sort(sortOption)
           .skip(skip)
           .limit(limit),
@@ -659,200 +639,91 @@ class VolunteerService {
     }
   }
 
-  /**
-   * Get a specific volunteer offer
-   * @param {String} offerId - Offer ID
-   * @returns {Promise<VolunteerOffer>}
-   */
-  async getOfferDetail(offerId) {
-    try {
-      const offer = await VolunteerOffer.findById(offerId)
-        .populate('volunteer_id', 'display_name email profile_picture bio')
-        .populate('campaign_id', 'title status goal_amount description')
-        .populate('creator_id', 'display_name email');
-
-      if (!offer || offer.deleted_at) {
-        const error = new Error('Offer not found');
-        error.statusCode = 404;
-        error.code = 'OFFER_NOT_FOUND';
-        throw error;
-      }
-
-      return offer;
-    } catch (error) {
-      logger.error('Error getting offer detail', {
-        offerId,
-        error: error.message,
-      });
-      throw error;
+  /** One offer, for the two people it concerns (and staff). */
+  async getOfferDetail(offerId, viewerId, isAdmin = false) {
+    const offer = await VolunteerOffer.findOne({ _id: offerId, deleted_at: null })
+      .populate('volunteer_id', 'display_name username profile_picture')
+      .populate('campaign_id', 'title');
+    if (!offer || !(isAdmin || same(offer.creator_id, viewerId) || same(offer.volunteer_id, viewerId))) {
+      throw fail('We couldn’t find that offer', 404, 'OFFER_NOT_FOUND');
     }
+    return offer;
   }
 
-  /**
-   * Accept a volunteer offer
-   * @param {String} offerId - Offer ID
-   * @param {String} creatorId - Campaign creator ID
-   * @param {Date} startDate - When volunteer starts
-   * @returns {Promise<VolunteerOffer>}
-   */
-  async acceptOffer(offerId, creatorId, startDate = new Date()) {
-    try {
-      const offer = await VolunteerOffer.findById(offerId);
-      if (!offer || offer.deleted_at) {
-        const error = new Error('Offer not found');
-        error.statusCode = 404;
-        error.code = 'OFFER_NOT_FOUND';
-        throw error;
-      }
-
-      // Verify creator authorization
-      if (offer.creator_id.toString() !== creatorId) {
-        const error = new Error('Unauthorized to accept this offer');
-        error.statusCode = 403;
-        error.code = 'FORBIDDEN';
-        throw error;
-      }
-
-      // Check offer status
-      if (offer.status !== 'pending') {
-        const error = new Error(`Cannot accept offer with status ${offer.status}`);
-        error.statusCode = 400;
-        error.code = 'INVALID_OFFER_STATUS';
-        throw error;
-      }
-
-      // Check if offer expired
-      if (!offer.isValid()) {
-        const error = new Error('Offer has expired');
-        error.statusCode = 410;
-        error.code = 'OFFER_EXPIRED';
-        throw error;
-      }
-
-      await offer.accept(startDate);
-
-      logger.info('Volunteer offer accepted', {
-        offerId,
-        volunteerId: offer.volunteer_id.toString(),
-        campaignId: offer.campaign_id.toString(),
-      });
-
-      return offer;
-    } catch (error) {
-      logger.error('Error accepting offer', {
-        offerId,
-        creatorId,
-        error: error.message,
-      });
-      throw error;
-    }
+  /** Answer or finish an offer, only if it's still where we expect it. */
+  async _moveOffer(offerId, creatorId, from, set) {
+    const offer = await VolunteerOffer.findOneAndUpdate(
+      { _id: offerId, creator_id: creatorId, deleted_at: null, status: from },
+      { $set: { ...set, status_changed_at: new Date() } },
+      { new: true }
+    )
+      .populate('volunteer_id', 'display_name username profile_picture')
+      .populate('campaign_id', 'title');
+    if (offer) return offer;
+    const found = await VolunteerOffer.findById(offerId).select('creator_id status deleted_at').lean();
+    if (!found || found.deleted_at) throw fail('We couldn’t find that offer', 404, 'OFFER_NOT_FOUND');
+    if (!same(found.creator_id, creatorId)) throw fail('Only the campaign’s organizer can answer this', 403, 'FORBIDDEN');
+    throw fail(from === 'pending' ? 'You’ve already answered this offer' : 'Accept this offer before marking it as done', 409, 'INVALID_OFFER_STATUS');
   }
 
-  /**
-   * Decline a volunteer offer
-   * @param {String} offerId - Offer ID
-   * @param {String} creatorId - Campaign creator ID
-   * @param {String} reason - Decline reason
-   * @returns {Promise<VolunteerOffer>}
-   */
+  async acceptOffer(offerId, creatorId, note) {
+    const offer = await this._moveOffer(offerId, creatorId, 'pending', { status: 'accepted', started_at: new Date() });
+    this._tellAboutOffer(offer, offer.volunteer_id._id, 'volunteer_offer_accepted', offer.campaign_id, { campaign_id: offer.campaign_id._id });
+    // A conversation gives both people somewhere to make plans.
+    try {
+      const MessagingService = require('./MessagingService');
+      const { conversation, created } = await MessagingService.getOrCreateConversation({
+        initiatorId: creatorId,
+        recipientId: offer.volunteer_id._id,
+        contextType: 'volunteer',
+        campaignId: offer.campaign_id._id,
+        subject: offer.title,
+      });
+      if (created) await MessagingService.sendMessage({ conversation, senderId: creatorId, body: `Your offer “${offer.title}” was accepted. You can make plans here.`, isSystem: true });
+      if (note) await MessagingService.sendMessage({ conversation, senderId: creatorId, body: note });
+    } catch (err) {
+      logger.warn('Failed to open offer conversation', { offerId, error: err.message });
+    }
+    return offer;
+  }
+
   async declineOffer(offerId, creatorId, reason) {
-    try {
-      const offer = await VolunteerOffer.findById(offerId);
-      if (!offer || offer.deleted_at) {
-        const error = new Error('Offer not found');
-        error.statusCode = 404;
-        error.code = 'OFFER_NOT_FOUND';
-        throw error;
-      }
-
-      // Verify creator authorization
-      if (offer.creator_id.toString() !== creatorId) {
-        const error = new Error('Unauthorized to decline this offer');
-        error.statusCode = 403;
-        error.code = 'FORBIDDEN';
-        throw error;
-      }
-
-      // Check offer status
-      if (offer.status !== 'pending') {
-        const error = new Error(`Cannot decline offer with status ${offer.status}`);
-        error.statusCode = 400;
-        error.code = 'INVALID_OFFER_STATUS';
-        throw error;
-      }
-
-      await offer.decline(reason);
-
-      logger.info('Volunteer offer declined', {
-        offerId,
-        volunteerId: offer.volunteer_id.toString(),
-        campaignId: offer.campaign_id.toString(),
-        reason,
-      });
-
-      return offer;
-    } catch (error) {
-      logger.error('Error declining offer', {
-        offerId,
-        creatorId,
-        error: error.message,
-      });
-      throw error;
-    }
+    const offer = await this._moveOffer(offerId, creatorId, 'pending', { status: 'declined', decline_reason: reason || 'Not specified' });
+    this._tellAboutOffer(offer, offer.volunteer_id._id, 'volunteer_offer_declined', offer.campaign_id, { campaign_id: offer.campaign_id._id, reason: reason || undefined });
+    return offer;
   }
 
-  /**
-   * Complete a volunteer offer
-   * @param {String} offerId - Offer ID
-   * @param {String} volunteerId - Volunteer ID
-   * @param {Number} actualHours - Hours actually completed
-   * @param {String} completionNotes - Notes from volunteer
-   * @returns {Promise<VolunteerOffer>}
-   */
-  async completeOffer(offerId, volunteerId, actualHours, completionNotes) {
-    try {
-      const offer = await VolunteerOffer.findById(offerId);
-      if (!offer || offer.deleted_at) {
-        const error = new Error('Offer not found');
-        error.statusCode = 404;
-        error.code = 'OFFER_NOT_FOUND';
-        throw error;
-      }
-
-      // Verify volunteer authorization
-      if (offer.volunteer_id.toString() !== volunteerId) {
-        const error = new Error('Unauthorized to complete this offer');
-        error.statusCode = 403;
-        error.code = 'FORBIDDEN';
-        throw error;
-      }
-
-      // Check offer status
-      if (offer.status !== 'accepted') {
-        const error = new Error(`Cannot complete offer with status ${offer.status}`);
-        error.statusCode = 400;
-        error.code = 'INVALID_OFFER_STATUS';
-        throw error;
-      }
-
-      await offer.complete(actualHours, completionNotes);
-
-      logger.info('Volunteer offer completed', {
-        offerId,
-        volunteerId,
-        campaignId: offer.campaign_id.toString(),
-        actualHours,
+  /** The organizer says the help is finished, and how long it took. */
+  async completeOffer(offerId, creatorId, hours, notes) {
+    const before = await VolunteerOffer.findById(offerId).select('estimated_hours').lean();
+    const given = hours ?? before?.estimated_hours ?? 0;
+    const offer = await this._moveOffer(offerId, creatorId, 'accepted', {
+      status: 'completed',
+      actual_hours_completed: given,
+      completion_notes: notes || 'Marked as done',
+      completed_at: new Date(),
+    });
+    // The organizer has just confirmed the time, so it counts straight away.
+    const profile = given > 0 && (await VolunteerProfile.findByUserId(offer.volunteer_id._id));
+    if (profile) {
+      await VolunteerHourLog.create({
+        volunteer_id: offer.volunteer_id._id,
+        volunteer_profile_id: profile._id,
+        source: 'campaign',
+        whole_job: true,
+        campaign_id: offer.campaign_id._id,
+        hours: Math.min(300, Math.max(0.25, given)),
+        activity_date: new Date(),
+        description: offer.title,
+        status: 'verified',
+        verified_by: creatorId,
+        verified_at: new Date(),
+        verifier_role: 'creator',
       });
-
-      return offer;
-    } catch (error) {
-      logger.error('Error completing offer', {
-        offerId,
-        volunteerId,
-        error: error.message,
-      });
-      throw error;
+      await VolunteerProgramService.credit(profile._id, { hours: given, xp: Math.round(given * VOLUNTEER_XP.per_verified_hour) });
     }
+    this._tellAboutOffer(offer, offer.volunteer_id._id, 'volunteer_offer_completed', offer.campaign_id, { campaign_id: offer.campaign_id._id });
+    return offer;
   }
 
   /**
@@ -907,7 +778,7 @@ class VolunteerService {
   async getVolunteerMetrics(campaignId) {
     try {
       const metrics = await VolunteerOffer.aggregate([
-        { $match: { campaign_id: mongoose.Types.ObjectId(campaignId), deleted_at: null } },
+        { $match: { campaign_id: new mongoose.Types.ObjectId(campaignId), deleted_at: null } },
         {
           $facet: {
             total: [{ $count: 'count' }],
@@ -1119,28 +990,37 @@ class VolunteerService {
   }
 
   /**
-   * Transform volunteer offer data for API response
-   * Converts snake_case MongoDB fields to camelCase for frontend
-   * @param {Object|Array} offers - Offer document(s) from MongoDB
-   * @returns {Object|Array} Transformed offer(s)
+   * What the website gets. The volunteer was promised that the organizer sees
+   * their email and phone only after accepting.
    */
-  transformOfferForAPI(offers) {
-    const isArray = Array.isArray(offers);
-    const offerList = isArray ? offers : [offers];
-
-    const transformed = offerList.map(offer => {
-      const obj = offer.toObject ? offer.toObject() : offer;
-      return {
-        ...obj,
-        contactEmail: obj.contact_details?.email || null,
-        contactPhone: obj.contact_details?.phone || null,
-        // Keep old fields for backward compatibility if needed
-        volunteerEmail: obj.volunteer_id?.email || null,
-        volunteerPhone: obj.contact_details?.phone || null,
-      };
-    });
-
-    return isArray ? transformed : transformed[0];
+  transformOfferForAPI(offer, viewerId) {
+    const o = offer.toObject ? offer.toObject() : offer;
+    const who = o.volunteer_id?._id ? o.volunteer_id : null;
+    const own = same(o.volunteer_id, viewerId);
+    const shared = own || ['accepted', 'completed'].includes(o.status);
+    const lapsed = o.status === 'pending' && o.expires_at && o.expires_at < new Date();
+    return {
+      id: o._id,
+      campaign_id: o.campaign_id?._id ?? o.campaign_id,
+      campaign_title: o.campaign_id?.title,
+      volunteer_id: who?._id ?? o.volunteer_id,
+      volunteer_name: who ? who.display_name || who.username || null : null,
+      volunteer_picture: who?.profile_picture || null,
+      offer_type: o.offer_type,
+      title: o.title,
+      description: o.description,
+      skills: o.skills || [],
+      availability: o.availability,
+      estimated_hours: o.estimated_hours,
+      actual_hours: o.actual_hours_completed || null,
+      experience_level: o.experience_level,
+      status: lapsed ? 'expired' : o.status,
+      decline_reason: o.decline_reason,
+      completion_notes: o.completion_notes,
+      contact_details: shared ? o.contact_details : null,
+      created_at: o.created_at,
+      completed_at: o.completed_at,
+    };
   }
 }
 

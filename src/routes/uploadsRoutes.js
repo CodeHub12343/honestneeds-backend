@@ -43,7 +43,7 @@ router.get('/:filename', (req, res) => {
     res.set('Cross-Origin-Resource-Policy', 'cross-origin');
     
     // Security: Prevent directory traversal attacks
-    if (filename.includes('..') || filename.includes('/')) {
+    if (filename.includes('..') || /[/\\\0]/.test(filename)) {
       winstonLogger.warn('Upload security: Directory traversal attempt', {
         filename,
         ip: req.ip,
@@ -98,7 +98,8 @@ router.get('/:filename', (req, res) => {
       ip: req.ip,
     });
 
-    res.set('X-Content-Type-Options', 'nosniff');
+    // An uploaded file must never run as a page of ours
+    res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
     
     // Send file with cache headers (1 week)
     res.set('Cache-Control', 'public, max-age=604800'); // 7 days

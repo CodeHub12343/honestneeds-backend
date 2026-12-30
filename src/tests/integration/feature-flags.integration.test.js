@@ -26,7 +26,6 @@ const User = require('../../models/User');
 const FeatureFlagService = require('../../services/FeatureFlagService');
 const CampaignUpgradeService = require('../../services/CampaignUpgradeService');
 const CampaignBoostService = require('../../services/CampaignBoostService');
-const ConfigService = require('../../services/admin/ConfigService');
 
 jest.mock('../../services/NotificationDispatcher', () => ({
   notify: jest.fn().mockResolvedValue({ delivered: true, channels: ['in_app'] }),
@@ -164,9 +163,9 @@ describe('FeatureFlagService', () => {
     expect(await FeatureFlagService.isEnabled('community_boost')).toBe(true);
 
     // Warm the cache, then save through the real admin path.
-    await ConfigService.updateByKey('feature_flags', { community_boost: false }, { adminId: null });
+    await FeatureFlagService.set('community_boost', false);
 
-    // No manual invalidation here — ConfigService must have done it.
+    // No manual invalidation here — saving must have done it.
     expect(await FeatureFlagService.isEnabled('community_boost')).toBe(false);
   });
 });

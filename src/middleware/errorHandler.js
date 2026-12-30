@@ -1,4 +1,5 @@
 const logger = require('../utils/winstonLogger');
+const { isBadId } = require('./safeErrors');
 
 /**
  * Global error handler middleware
@@ -15,8 +16,7 @@ const errorHandler = (err, req, res, _next) => {
     path: req.path,
     method: req.method,
     userId: req.user?.id,
-    ip: req.ip,
-    userAgent: req.get('user-agent')
+    correlationId: req.correlationId,
   });
 
   // Default error response
@@ -29,8 +29,18 @@ const errorHandler = (err, req, res, _next) => {
   // Error Type Mapping
   // ============================================================================
 
+  // The request itself couldn't be read
+  if (err.type === 'entity.too.large') {
+    statusCode = 413;
+    errorCode = 'TOO_LARGE';
+    errorMessage = 'That’s too much to send at once. Shorten it and try again.';
+  } else if (err.type === 'entity.parse.failed' || err.type === 'encoding.unsupported' || err instanceof URIError) {
+    statusCode = 400;
+    errorCode = 'BAD_INPUT';
+    errorMessage = 'We couldn’t read that request. Check it and try again.';
+  }
   // Zod Validation Errors
-  if (err.name === 'ZodError' && err.errors) {
+  else if (err.name === 'ZodError' && err.errors) {
     statusCode = 422;
     errorCode = 'VALIDATION_ERROR';
     errorMessage = 'Input validation failed';
@@ -55,7 +65,9 @@ const errorHandler = (err, req, res, _next) => {
   else if (err.isJoi || err.name === 'ValidationError') {
     statusCode = 422;
     errorCode = 'VALIDATION_ERROR';
-    errorMessage = 'Input validation failed';
+    // The database rules carry a sentence for each field; show the first one.
+    const first = Object.values(err.errors || {})[0];
+    errorMessage = (first?.name === 'ValidatorError' && first.message) || 'Check what you entered and try again.';
     if (err.details) {
       errorDetails = err.details.map(detail => ({
         field: detail.path.join('.'),
@@ -78,6 +90,12 @@ const errorHandler = (err, req, res, _next) => {
       errorCode = 'DATABASE_ERROR';
       errorMessage = 'Database operation failed';
     }
+  }
+  // A mistyped or cut-off id in the address
+  else if (isBadId(err)) {
+    statusCode = 404;
+    errorCode = 'NOT_FOUND';
+    errorMessage = 'We couldn’t find that. Check the link and try again.';
   }
   // JWT Authentication Errors
   else if (err.name === 'JsonWebTokenError') {
@@ -108,8 +126,15 @@ const errorHandler = (err, req, res, _next) => {
   // Build Error Response
   // ============================================================================
 
+  // The website shows `message`. Never show people our internals.
+  // (A 503 is one we wrote ourselves, such as "email isn't set up yet".)
+  if (statusCode >= 500 && statusCode !== 503 && process.env.NODE_ENV === 'production') {
+    errorMessage = 'Something went wrong on our side. Please try again.';
+  }
+
   const errorResponse = {
     success: false,
+    message: errorMessage,
     error: {
       code: errorCode,
       message: errorMessage,

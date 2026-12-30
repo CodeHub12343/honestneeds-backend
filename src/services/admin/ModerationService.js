@@ -18,6 +18,25 @@ const CampaignUpgradeService = require('../CampaignUpgradeService');
 const CampaignUpgrade = require('../../models/CampaignUpgrade');
 const CampaignSupportBoost = require('../../models/CampaignSupportBoost');
 const CampaignBoostService = require('../CampaignBoostService');
+const NotificationDispatcher = require('../NotificationDispatcher');
+const { moderationRules } = require('../moderationRules');
+
+const refuse = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
+const DECIDED = { approve: 'looked at', reject: 'taken down', flag: 'flagged', escalate: 'passed up' };
+
+/** Tells an owner what staff did to their campaign, and why. */
+const tellOwner = (campaign, title, message) =>
+  NotificationDispatcher.notify({
+    userId: campaign.creator_id,
+    type: 'admin_message',
+    data: { campaign_id: campaign._id, campaign_title: campaign.title, title, message, action_url: `/campaigns/${campaign._id}` },
+  });
+const because = (reason) => (reason ? ` Reason: ${String(reason).trim()}` : '');
+
+/** Nobody should be able to give while a campaign is off, so it gets that time back. */
+const giveBackTime = (campaign, since) => {
+  if (campaign.end_date && since) campaign.end_date = new Date(campaign.end_date.getTime() + Math.max(0, Date.now() - new Date(since).getTime()));
+};
 
 class ModerationService {
   // ── AD-02 Campaign moderation queue ──────────────────────────────────
@@ -36,6 +55,8 @@ class ModerationService {
     if (reviewStatus && reviewStatus !== 'all') {
       filter['moderation.review_status'] = reviewStatus;
     }
+    // Drafts aren't on the site, so there is nothing to look over yet.
+    filter.status = { $ne: 'draft' };
 
     const sortMap = {
       oldest: { created_at: 1 },
@@ -46,7 +67,7 @@ class ModerationService {
 
     const [campaigns, total] = await Promise.all([
       Campaign.find(filter)
-        .sort(sortMap[sort] || sortMap.oldest)
+        .sort({ ...(sortMap[sort] || sortMap.oldest), _id: 1 })
         .skip(skip)
         .limit(limit)
         .populate('creator_id', 'display_name email verified trust_score')
@@ -101,25 +122,33 @@ class ModerationService {
     if (notes) campaign.moderation.review_notes = notes;
 
     let action;
+    let notice;
+    const wasDown = campaign.status === 'rejected' || before.review_status === 'rejected';
+    if (campaign.status === 'draft') throw refuse(400, 'NOT_LIVE', 'This campaign hasn’t been posted yet, so there’s nothing to decide');
+    if (wasDown && decision !== 'approve') throw refuse(409, 'ALREADY_DOWN', 'This campaign has been taken down. Put it back first');
     switch (decision) {
       case 'approve':
         campaign.moderation.review_status = 'approved';
         campaign.moderation.rejection_reason = null;
-        // Approving a draft makes it eligible; we don't auto-publish here —
-        // creator controls activation. But a paused-for-review campaign resumes.
-        action = 'campaign.approved';
+        campaign.moderation.flag_reason = null;
+        campaign.moderation.flagged_at = null;
+        // Those reports have been answered. New ones count from here.
+        campaign.moderation.report_count = 0;
+        if (wasDown) {
+          await this._putBack(campaign);
+          notice = ['Your campaign is back', campaign.status === 'active' ? `“${campaign.title}” is live again.` : `“${campaign.title}” is back on your dashboard.`];
+        }
+        action = wasDown ? 'campaign.restored' : 'campaign.approved';
         break;
       case 'reject':
-        if (!reason) {
-          const err = new Error('A rejection reason is required');
-          err.statusCode = 400;
-          err.code = 'REASON_REQUIRED';
-          throw err;
-        }
+        if (!String(reason || '').trim()) throw refuse(400, 'REASON_REQUIRED', 'Write a reason');
         campaign.moderation.review_status = 'rejected';
         campaign.moderation.rejection_reason = reason;
+        campaign.moderation.status_before = campaign.status;
+        campaign.moderation.down_since = now;
         campaign.status = 'rejected';
         action = 'campaign.rejected';
+        notice = ['Your campaign was taken down', `We took “${campaign.title}” off the site.${because(reason)} Contact support if you think that’s wrong.`];
         break;
       case 'flag':
         campaign.moderation.review_status = 'flagged';
@@ -147,13 +176,35 @@ class ModerationService {
       action,
       entityType: 'Campaign',
       entityId: campaign._id,
-      description: `Campaign "${campaign.title}" ${decision}d`,
+      description: `Campaign “${campaign.title}” ${wasDown ? 'put back' : DECIDED[decision]}`,
       changes: { before, after: { review_status: campaign.moderation.review_status, status: campaign.status } },
       metadata: { reason, notes },
       req,
     });
+    if (notice) await tellOwner(campaign, ...notice);
 
-    return campaign.toObject ? campaign.toObject() : campaign;
+    return campaign.toObject();
+  }
+
+  /** As it was before it was taken down, with the time it lost. */
+  static async _putBack(campaign) {
+    const m = campaign.moderation;
+    const was = m.status_before || (campaign.published_at || campaign.start_date ? 'active' : 'draft');
+    campaign.status = was;
+    if (was === 'active') {
+      giveBackTime(campaign, m.down_since || m.flagged_at);
+      const owner = await User.findById(campaign.creator_id).select('blocked deleted_at').lean();
+      // Nobody could receive the money, or it has simply run out of time.
+      if (!owner || owner.blocked || owner.deleted_at) {
+        campaign.status = 'paused';
+        campaign.paused_at = new Date();
+      } else if (campaign.end_date && campaign.end_date <= new Date()) {
+        campaign.status = 'completed';
+        campaign.completed_at = campaign.completed_at || campaign.end_date;
+      }
+    }
+    m.status_before = null;
+    m.down_since = null;
   }
 
   /**
@@ -171,7 +222,26 @@ class ModerationService {
       throw err;
     }
     const before = { status: campaign.status };
-    campaign.status = pause ? 'paused' : 'active';
+    campaign.moderation = campaign.moderation || {};
+    if (pause) {
+      if (campaign.status !== 'active') throw refuse(409, 'NOT_LIVE', 'Only a live campaign can be paused');
+      campaign.status = 'paused';
+      campaign.paused_at = new Date();
+      campaign.moderation.paused_by_staff = true;
+      campaign.moderation.pause_reason = reason || null;
+    } else {
+      if (campaign.status !== 'paused') throw refuse(409, 'NOT_PAUSED', 'Only a paused campaign can be started again');
+      const owner = await User.findById(campaign.creator_id).select('blocked deleted_at').lean();
+      if (!owner || owner.blocked || owner.deleted_at) {
+        throw refuse(409, 'OWNER_NOT_ACTIVE', 'Its owner’s account is blocked or deleted, so nobody could receive the money');
+      }
+      giveBackTime(campaign, campaign.paused_at);
+      if (campaign.end_date && campaign.end_date <= new Date()) throw refuse(409, 'CAMPAIGN_ENDED', 'This campaign has reached its end date, so it can’t start again');
+      campaign.status = 'active';
+      campaign.paused_at = undefined;
+      campaign.moderation.paused_by_staff = false;
+      campaign.moderation.pause_reason = null;
+    }
     await campaign.save();
 
     await AuditService.record({
@@ -179,11 +249,14 @@ class ModerationService {
       action: pause ? 'campaign.paused' : 'campaign.resumed',
       entityType: 'Campaign',
       entityId: campaign._id,
-      description: `Campaign "${campaign.title}" ${pause ? 'paused' : 'resumed'} by admin`,
+      description: `Campaign “${campaign.title}” ${pause ? 'paused' : 'started again'}`,
       changes: { before, after: { status: campaign.status } },
       metadata: { reason },
       req,
     });
+    await (pause
+      ? tellOwner(campaign, 'Your campaign was paused', `Our team paused “${campaign.title}”.${because(reason)} Nobody can give to it until we start it again.`)
+      : tellOwner(campaign, 'Your campaign is live again', `We started “${campaign.title}” again, and gave back the time it was paused.`));
     return campaign.toObject();
   }
 
@@ -500,7 +573,10 @@ class ModerationService {
       err.code = 'COMMENT_NOT_FOUND';
       throw err;
     }
+    if (comment.is_deleted) throw refuse(409, 'ALREADY_REMOVED', 'This comment has already been removed');
     const before = { status: comment.status, is_deleted: comment.is_deleted };
+    // Whatever is decided, those reports have been answered. New ones count from here.
+    comment.report_count = 0;
 
     let auditAction;
     switch (action) {
@@ -533,7 +609,7 @@ class ModerationService {
       action: auditAction,
       entityType: 'Comment',
       entityId: comment._id,
-      description: `Comment ${action}d by admin`,
+      description: { hide: 'Comment hidden', unhide: 'Comment kept', remove: 'Comment removed' }[action],
       changes: { before, after: { status: comment.status, is_deleted: comment.is_deleted } },
       metadata: { reason },
       req,
@@ -547,21 +623,17 @@ class ModerationService {
    * threshold. Intended to be called from the public report endpoint, but
    * exposed here so the admin layer owns the flagging policy.
    */
-  static async registerCampaignReport(campaignId, { threshold = 3 } = {}) {
-    const campaign = await Campaign.findById(campaignId);
-    if (!campaign) return null;
-    campaign.moderation = campaign.moderation || {};
-    campaign.moderation.report_count = (campaign.moderation.report_count || 0) + 1;
-    if (
-      campaign.moderation.report_count >= threshold &&
-      campaign.moderation.review_status === 'approved'
-    ) {
-      campaign.moderation.review_status = 'flagged';
-      campaign.moderation.flag_reason = `Auto-flagged after ${campaign.moderation.report_count} reports`;
-      campaign.moderation.flagged_at = new Date();
+  static async registerCampaignReport(campaignId) {
+    const { campaign_report_flag_threshold: limit } = await moderationRules();
+    const campaign = await Campaign.findByIdAndUpdate(campaignId, { $inc: { 'moderation.report_count': 1 } }, { new: true }).select('moderation');
+    const count = campaign?.moderation?.report_count || 0;
+    if (count >= limit) {
+      await Campaign.updateOne(
+        { _id: campaignId, 'moderation.review_status': { $in: ['pending', 'approved'] } },
+        { $set: { 'moderation.review_status': 'flagged', 'moderation.flag_reason': `${count} people reported it`, 'moderation.flagged_at': new Date() } }
+      );
     }
-    await campaign.save();
-    return campaign.moderation;
+    return count;
   }
 }
 

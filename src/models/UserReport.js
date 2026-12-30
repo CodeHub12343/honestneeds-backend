@@ -43,7 +43,14 @@ const userReportSchema = new mongoose.Schema(
     description: {
       type: String,
       maxlength: 5000,
-      required: true
+      default: ''
+    },
+    // What was reported, and where staff can see it
+    about: {
+      kind: { type: String, enum: ['campaign', 'post', 'comment', 'video'] },
+      item_id: { type: mongoose.Schema.Types.ObjectId },
+      title: { type: String, maxlength: 200 },
+      path: { type: String, maxlength: 200 }
     },
     evidence_urls: [{
       type: String,
@@ -101,6 +108,11 @@ userReportSchema.index({ severity: 1, status: 1 });
 userReportSchema.index({ reporter_id: 1, created_at: -1 });
 userReportSchema.index({ resolved_by: 1, resolved_at: -1 });
 userReportSchema.index({ reason: 1, status: 1 });
+// One open report per person per thing
+userReportSchema.index(
+  { reporter_id: 1, 'about.item_id': 1 },
+  { unique: true, partialFilterExpression: { status: 'open', 'about.item_id': { $exists: true } } }
+);
 
 /**
  * Instance Methods

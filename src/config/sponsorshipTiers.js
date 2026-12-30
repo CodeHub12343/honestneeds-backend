@@ -17,7 +17,6 @@ const SPONSORSHIP_TIERS = [
       'Thank-you email from James',
     ],
     color: '#6B7280',
-    icon: '🤝',
   },
   {
     id: 'bronze',
@@ -29,7 +28,6 @@ const SPONSORSHIP_TIERS = [
       'Social media shoutout',
     ],
     color: '#92400E',
-    icon: '🥉',
   },
   {
     id: 'silver',
@@ -42,7 +40,6 @@ const SPONSORSHIP_TIERS = [
       'Dedicated social post',
     ],
     color: '#6B7280',
-    icon: '🥈',
   },
   {
     id: 'gold',
@@ -55,7 +52,6 @@ const SPONSORSHIP_TIERS = [
       'Featured logo placement on Sponsor Wall',
     ],
     color: '#D97706',
-    icon: '🥇',
   },
   {
     id: 'platinum',
@@ -68,32 +64,29 @@ const SPONSORSHIP_TIERS = [
       'Homepage placement (30 days)',
     ],
     color: '#7C3AED',
-    icon: '💎',
   },
   {
     id: 'champion',
     name: 'Community Champion',
     price: 1000,
-    recurring: true,
+    recurring: false,
     benefits: [
       'All Platinum benefits',
       'Video shoutout',
       'Priority campaign listing',
     ],
     color: '#1D4ED8',
-    icon: '🏆',
   },
   {
     id: 'growth_partner',
     name: 'Growth Partner',
     price: 2500,
-    recurring: true,
+    recurring: false,
     benefits: [
       'All Champion benefits',
       'Featured campaign promotion for 60 days',
     ],
     color: '#065F46',
-    icon: '📈',
   },
   {
     id: 'silver_sponsor_org',
@@ -111,7 +104,6 @@ const SPONSORSHIP_TIERS = [
       'Larger ad placement',
     ],
     color: '#0F172A',
-    icon: '🌐',
   },
   {
     id: 'gold_sponsor_org',
@@ -129,7 +121,6 @@ const SPONSORSHIP_TIERS = [
       'VIP partnership call',
     ],
     color: '#7C2D12',
-    icon: '👑',
   },
   {
     id: 'platinum_national',
@@ -147,7 +138,6 @@ const SPONSORSHIP_TIERS = [
       'Custom Enterprise terms',
     ],
     color: '#1E1B4B',
-    icon: '🌟',
   },
 ];
 

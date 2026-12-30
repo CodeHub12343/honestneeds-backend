@@ -77,6 +77,7 @@ const createPaymentMethodSchema = Joi.object({
       bank_name: Joi.string()
         .trim()
         .max(100)
+        .allow('')
         .optional()
         .messages({
           'string.max': 'Bank name must be at most 100 characters'
@@ -140,6 +141,17 @@ const createPaymentMethodSchema = Joi.object({
  * Allows updating nickname and primary status
  */
 const updatePaymentMethodSchema = Joi.object({
+  type: Joi.any().strip(), // sent along by the app; an account can't change kind
+  // New details replace the old ones completely, so all of them are needed
+  bank_account: Joi.object({
+    account_holder: Joi.string().trim().min(2).max(100).required().messages({ 'any.required': 'Account holder name is required' }),
+    account_number: Joi.string().trim().regex(/^\d{4,17}$/).required().messages({ 'string.pattern.base': 'Account number must be 4-17 digits', 'any.required': 'Account number is required' }),
+    routing_number: Joi.string().trim().regex(/^\d{9}$/).optional().messages({ 'string.pattern.base': 'Routing number must be exactly 9 digits' }),
+    bank_name: Joi.string().trim().max(100).allow('').optional(),
+    account_type: Joi.string().valid('checking', 'savings').optional(),
+  }).optional(),
+  mobile_number: Joi.string().trim().regex(/^\+?[0-9]{7,15}$/).optional().messages({ 'string.pattern.base': 'Mobile number must be 7-15 digits (with optional +)' }),
+  mobile_money_provider: Joi.string().valid('mpesa', 'mtn_money', 'airtel_money').optional(),
   nickname: Joi.string()
     .trim()
     .allow('')

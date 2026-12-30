@@ -72,7 +72,7 @@ const donationLimiter = rateLimit({
   message: {
     success: false,
     error: 'RATE_LIMIT_EXCEEDED',
-    message: 'Too many donation attempts. Please try again later.',
+    message: 'That’s a lot of gifts at once. Wait a minute, then try again.',
   },
   statusCode: 429,
   standardHeaders: true, // Return rate limit info in `RateLimit-*` headers
@@ -98,7 +98,7 @@ const donationLimiter = rateLimit({
     res.status(429).json({
       success: false,
       error: 'RATE_LIMIT_EXCEEDED',
-      message: 'Too many donation attempts. Please wait 60 seconds before trying again.',
+      message: 'That’s a lot of gifts at once. Wait a minute, then try again.',
       retryAfter: 60,
     });
   },
@@ -257,11 +257,11 @@ const paymentMethodLimiter = rateLimit({
 const refundLimiter = rateLimit({
   store: store,
   windowMs: 60 * 60 * 1000, // 1 hour window
-  max: 3, // Max 3 refund requests per hour
+  max: 10, // refund requests per hour
   message: {
     success: false,
     error: 'RATE_LIMIT_EXCEEDED',
-    message: 'Too many refund requests. Please try again later.',
+    message: 'You’ve asked for a few refunds already. Try again in an hour.',
   },
   statusCode: 429,
   standardHeaders: true,
@@ -282,7 +282,7 @@ const refundLimiter = rateLimit({
     res.status(429).json({
       success: false,
       error: 'RATE_LIMIT_EXCEEDED',
-      message: 'Too many refund requests. Please wait before requesting another refund.',
+      message: 'You’ve asked for a few refunds already. Try again in an hour.',
       retryAfter: 3600,
     });
   },

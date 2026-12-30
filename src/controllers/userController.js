@@ -13,7 +13,10 @@
  */
 
 const User = require('../models/User');
-const { hashPassword, verifyPassword } = require('../utils/passwordUtils');
+const userService = require('../services/userService');
+const VerificationService = require('../services/VerificationService');
+
+const refuse = (message, statusCode, code) => Object.assign(new Error(message), { statusCode, code });
 const winstonLogger = require('../utils/winstonLogger');
 const fs = require('fs');
 const path = require('path');
@@ -62,18 +65,17 @@ exports.getUserProfile = async (req, res, next) => {
 
     // Public view: exclude sensitive fields
     if (!currentUser || currentUser.id !== id) {
+      const open = user.privacy?.profile_visibility !== 'private';
       return res.status(200).json({
         success: true,
         data: {
           id: user._id,
           displayName: user.display_name,
-          bio: user.bio,
           avatarUrl: user.avatar_url,
-          location: {
-            city: user.location?.city,
-            country: user.location?.country,
-          },
-          stats: user.stats,
+          // Only what they've chosen to show
+          bio: open ? user.bio : undefined,
+          location: open && user.privacy?.show_location ? { city: user.location?.city, country: user.location?.country } : undefined,
+          stats: open && user.privacy?.show_stats ? user.stats : undefined,
           role: user.role === 'creator' ? 'creator' : 'user', // Hide admin roles
           verified: user.verified,
         },
@@ -236,7 +238,15 @@ exports.updateUserProfile = async (req, res, next) => {
     }
 
     // Apply updates
+    // A new number hasn't been proved yet
+    const newPhone = updates.phone !== undefined && updates.phone !== user.phone;
     Object.assign(user, updates);
+    if (newPhone) {
+      user.phone_verified = false;
+      user.verification_badges.phone_verified = false;
+      VerificationService.recomputeTrustScore(user);
+    }
+    user.recomputeProfileCompletion();
     user.updated_at = new Date();
 
     // Save updated user
@@ -322,19 +332,12 @@ exports.uploadProfilePicture = async (req, res, next) => {
       return next(error);
     }
 
-    // Validate file type
-    const allowedMimes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-    if (!allowedMimes.includes(uploadedFile.mimetype)) {
-      const error = new Error('Invalid file type. Allowed: JPEG, PNG, GIF, WebP');
-      error.statusCode = 400;
-      error.code = 'INVALID_FILE_TYPE';
-      return next(error);
-    }
+    // The upload step has already turned away anything that isn't a photo
 
     // Validate file size (5MB max for avatars)
-    const maxSize = 5 * 1024 * 1024; // 5MB
+    const maxSize = 10 * 1024 * 1024; // 10MB, the same as the app says
     if (uploadedFile.size > maxSize) {
-      const error = new Error('File size exceeds 5MB limit');
+      const error = new Error('That photo is over 10 MB. Choose a smaller one');
       error.statusCode = 400;
       error.code = 'FILE_TOO_LARGE';
       return next(error);
@@ -617,256 +620,31 @@ exports.updateSettings = async (req, res, next) => {
 };
 
 /**
- * POST /users/:id/change-password
- * Change user password
- * Protected endpoint - requires current password for verification
- *
- * @param {Object} req - Express request
- * @param {string} req.params.id - User ID
- * @param {Object} req.body - Password change data
- * @param {string} req.body.currentPassword - Current password (required)
- * @param {string} req.body.newPassword - New password (required, min 8 chars, strong)
- * @param {Object} req.user - Current authenticated user
- * @returns {Object} Success message
+ * POST /api/users/:id/change-password { currentPassword, newPassword }
+ * Logs out every other device; the reply holds the login to carry on with.
  */
 exports.changePassword = async (req, res, next) => {
   try {
-    const { id } = req.params;
-    const { currentPassword, newPassword } = req.body;
-    const currentUser = req.user;
-
-    // Check authentication
-    if (!currentUser) {
-      const error = new Error('Authentication required');
-      error.statusCode = 401;
-      error.code = 'NOT_AUTHENTICATED';
-      return next(error);
-    }
-
-    // Users can only change their own password
-    if (currentUser.id !== id) {
-      const error = new Error('You can only change your own password');
-      error.statusCode = 403;
-      error.code = 'FORBIDDEN';
-      return next(error);
-    }
-
-    // Validate user ID format
-    if (!id.match(/^[0-9a-fA-F]{24}$/)) {
-      const error = new Error('Invalid user ID format');
-      error.statusCode = 400;
-      error.code = 'INVALID_USER_ID';
-      return next(error);
-    }
-
-    // Validate inputs
-    if (!currentPassword || typeof currentPassword !== 'string' || currentPassword.length < 1) {
-      const error = new Error('Current password is required');
-      error.statusCode = 400;
-      error.code = 'MISSING_CURRENT_PASSWORD';
-      return next(error);
-    }
-
-    if (!newPassword || typeof newPassword !== 'string') {
-      const error = new Error('New password is required');
-      error.statusCode = 400;
-      error.code = 'MISSING_NEW_PASSWORD';
-      return next(error);
-    }
-
-    if (newPassword.length < 8) {
-      const error = new Error('New password must be at least 8 characters long');
-      error.statusCode = 400;
-      error.code = 'PASSWORD_TOO_SHORT';
-      return next(error);
-    }
-
-    if (newPassword.length > 128) {
-      const error = new Error('Password must not exceed 128 characters');
-      error.statusCode = 400;
-      error.code = 'PASSWORD_TOO_LONG';
-      return next(error);
-    }
-
-    // Check for password strength (basic: mix of upper, lower, numbers, special chars) - optional
-    const passwordStrengthRegex = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?`~])/;
-    if (!passwordStrengthRegex.test(newPassword)) {
-      const error = new Error('Password must contain uppercase, lowercase, number, and special character');
-      error.statusCode = 400;
-      error.code = 'WEAK_PASSWORD';
-      return next(error);
-    }
-
-    // Fetch user with password hash
-    const user = await User.findById(id);
-
-    if (!user || user.deleted_at) {
-      const error = new Error('User not found');
-      error.statusCode = 404;
-      error.code = 'USER_NOT_FOUND';
-      return next(error);
-    }
-
-    // Verify current password
-    const isPasswordValid = await user.comparePassword(currentPassword);
-    if (!isPasswordValid) {
-      winstonLogger.warn('Failed password change attempt - invalid current password', {
-        userId: id,
-        ip: req.ip,
-      });
-
-      const error = new Error('Current password is incorrect');
-      error.statusCode = 401;
-      error.code = 'INVALID_CURRENT_PASSWORD';
-      return next(error);
-    }
-
-    // Prevent reusing same password
-    const sameAsNew = await verifyPassword(newPassword, user.password_hash);
-    if (sameAsNew) {
-      const error = new Error('New password cannot be the same as current password');
-      error.statusCode = 400;
-      error.code = 'PASSWORD_SAME_AS_CURRENT';
-      return next(error);
-    }
-
-    // Update password
-    user.password_hash = newPassword;
-    user.updated_at = new Date();
-    await user.save(); // Pre-save hook will hash the password
-
-    winstonLogger.info('User password changed', {
-      userId: id,
-      ip: req.ip,
-    });
-
-    res.status(200).json({
-      success: true,
-      message: 'Password changed successfully',
-    });
+    if (req.user.id !== req.params.id) throw refuse('You can only change your own password', 403, 'FORBIDDEN');
+    const { currentPassword, newPassword } = req.body || {};
+    if (!currentPassword || !newPassword) throw refuse('Enter your current password and a new one', 400, 'MISSING_PASSWORD_FIELDS');
+    const result = await userService.changePassword(req.user.id, currentPassword, newPassword);
+    res.status(200).json({ success: true, message: result.message, data: { token: result.accessToken, refreshToken: result.refreshToken } });
   } catch (error) {
-    winstonLogger.error('Error changing password', {
-      userId: req.params.id,
-      error: error.message,
-      stack: error.stack,
-    });
     next(error);
   }
 };
 
 /**
- * DELETE /users/:id
- * Delete user account (soft delete)
- * Protected endpoint - user can only delete own account, admin can delete any
- * Marks user as deleted without removing data from database
- *
- * @param {Object} req - Express request
- * @param {string} req.params.id - User ID to delete
- * @param {Object} req.body - Optional deletion data
- * @param {string} req.body.reason - Reason for deletion (optional)
- * @param {string} req.body.password - User's password for verification (required for non-admin)
- * @param {Object} req.user - Current authenticated user
- * @returns {Object} Success message
+ * DELETE /api/users/:id { password, reason? }
+ * Members close their own account. Staff use the admin pages, which keep a record.
  */
 exports.deleteAccount = async (req, res, next) => {
   try {
-    const { id } = req.params;
-    const { reason, password } = req.body;
-    const currentUser = req.user;
-
-    // Check authentication
-    if (!currentUser) {
-      const error = new Error('Authentication required');
-      error.statusCode = 401;
-      error.code = 'NOT_AUTHENTICATED';
-      return next(error);
-    }
-
-    // Validate user ID format
-    if (!id.match(/^[0-9a-fA-F]{24}$/)) {
-      const error = new Error('Invalid user ID format');
-      error.statusCode = 400;
-      error.code = 'INVALID_USER_ID';
-      return next(error);
-    }
-
-    // Authorization: user can delete own account, only super-admin can delete others
-    if (currentUser.id !== id && currentUser.role !== 'admin') {
-      const error = new Error('You can only delete your own account');
-      error.statusCode = 403;
-      error.code = 'FORBIDDEN';
-      return next(error);
-    }
-
-    // Non-admin users must provide password verification
-    if (currentUser.role !== 'admin') {
-      if (!password || typeof password !== 'string') {
-        const error = new Error('Password is required to delete your account');
-        error.statusCode = 400;
-        error.code = 'MISSING_PASSWORD';
-        return next(error);
-      }
-    }
-
-    // Fetch user
-    const user = await User.findById(id);
-
-    if (!user || user.deleted_at) {
-      const error = new Error('User not found or already deleted');
-      error.statusCode = 404;
-      error.code = 'USER_NOT_FOUND';
-      return next(error);
-    }
-
-    // Verify password for non-admin deletion
-    if (currentUser.role !== 'admin') {
-      const isPasswordValid = await user.comparePassword(password);
-      if (!isPasswordValid) {
-        winstonLogger.warn('Failed account deletion - invalid password', {
-          userId: id,
-          ip: req.ip,
-        });
-
-        const error = new Error('Invalid password');
-        error.statusCode = 401;
-        error.code = 'INVALID_PASSWORD';
-        return next(error);
-      }
-    }
-
-    // Prevent deleting admin accounts (only super-admin can)
-    if (user.role === 'admin' && currentUser.role !== 'admin') {
-      const error = new Error('Cannot delete admin accounts');
-      error.statusCode = 403;
-      error.code = 'CANNOT_DELETE_ADMIN';
-      return next(error);
-    }
-
-    // Soft delete user
-    user.deleted_at = new Date();
-    user.deletion_reason = reason || 'User requested deletion';
-    user.deleted_by = currentUser.id;
-    user.updated_at = new Date();
-
-    await user.save();
-
-    winstonLogger.info('User account deleted', {
-      userId: id,
-      deletedBy: currentUser.id,
-      reason: reason || 'User requested deletion',
-      ip: req.ip,
-    });
-
-    res.status(200).json({
-      success: true,
-      message: 'Account deleted successfully. Your data will be retained for 30 days in case you change your mind.',
-    });
+    if (req.user.id !== req.params.id) throw refuse('You can only close your own account', 403, 'FORBIDDEN');
+    const result = await userService.deleteAccount(req.user.id, req.body || {});
+    res.status(200).json({ success: true, message: result.message, data: { campaigns_paused: result.campaigns_paused } });
   } catch (error) {
-    winstonLogger.error('Error deleting user account', {
-      userId: req.params.id,
-      error: error.message,
-      stack: error.stack,
-    });
     next(error);
   }
 };

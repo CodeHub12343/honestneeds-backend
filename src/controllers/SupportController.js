@@ -36,13 +36,12 @@ class SupportController {
   // POST /api/support/tickets
   static async createTicket(req, res) {
     try {
-      const { subject, body, category, priority, attachments } = req.body || {};
+      const { subject, body, category, attachments } = req.body || {};
       const { ticket, pii_warn } = await SupportService.createTicket({
         userId: req.user.userId,
         subject,
         body,
         category,
-        priority,
         attachments,
       });
       return res.status(201).json({

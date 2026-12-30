@@ -73,7 +73,7 @@ const shareWithdrawalSchema = new mongoose.Schema(
     amount_requested: {
       type: Number,
       required: [true, 'Amount is required'],
-      min: 100, // Minimum $1
+      min: 0, // the $5 minimum applies when asking; a returned gift can shrink it later
     },
 
     processing_fee: {

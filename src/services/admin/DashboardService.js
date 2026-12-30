@@ -19,6 +19,9 @@ const UserReport = require('../../models/UserReport');
 const Alert = require('../../models/Alert');
 const IdentityVerification = require('../../models/IdentityVerification');
 const AuditLog = require('../../models/AuditLog');
+const BusinessVerification = require('../../models/BusinessVerification');
+const CampaignComment = require('../../models/CampaignComment');
+const { SupportTicket } = require('../../models/SupportTicket');
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -83,8 +86,8 @@ class DashboardService {
     const [total, newCampaigns, pendingModeration, flagged] = await Promise.all([
       Campaign.countDocuments({ is_deleted: { $ne: true } }),
       Campaign.countDocuments({ is_deleted: { $ne: true }, created_at: { $gte: windowStart } }),
-      Campaign.countDocuments({ is_deleted: { $ne: true }, 'moderation.review_status': 'pending' }),
-      Campaign.countDocuments({ is_deleted: { $ne: true }, 'moderation.review_status': 'flagged' }),
+      Campaign.countDocuments({ is_deleted: { $ne: true }, status: { $ne: 'draft' }, 'moderation.review_status': 'pending' }),
+      Campaign.countDocuments({ is_deleted: { $ne: true }, status: { $ne: 'draft' }, 'moderation.review_status': 'flagged' }),
     ]);
 
     return {
@@ -97,7 +100,7 @@ class DashboardService {
   }
 
   static async getFinancialSummary(windowStart) {
-    const matchVerified = { status: { $in: ['verified', 'approved'] } };
+    const matchVerified = { transaction_type: 'donation', status: { $in: ['verified', 'approved'] } };
 
     const [allTime, windowed] = await Promise.all([
       Transaction.aggregate([
@@ -143,13 +146,16 @@ class DashboardService {
   }
 
   static async getQueueSizes() {
-    const [openReports, pendingVerifications, openAlerts, criticalAlerts, pendingPayouts] =
+    const [openReports, pendingVerifications, openAlerts, criticalAlerts, pendingPayouts, openSupport, businessChecks, flaggedComments] =
       await Promise.all([
         UserReport.countDocuments({ status: { $in: ['open', 'investigating'] } }),
-        IdentityVerification.countDocuments({ status: { $in: ['pending', 'needs_more_info'] } }),
+        IdentityVerification.countDocuments({ status: 'pending' }),
         Alert.countDocuments({ status: { $in: ['open', 'investigating'] } }),
         Alert.countDocuments({ severity: 'critical', status: { $in: ['open', 'investigating'] } }),
         Transaction.countDocuments({ status: 'pending_hold' }),
+        SupportTicket.countDocuments({ status: 'open' }),
+        BusinessVerification.countDocuments({ status: 'pending' }),
+        CampaignComment.countDocuments({ is_deleted: false, $or: [{ status: 'flagged' }, { report_count: { $gt: 0 } }] }),
       ]);
     return {
       open_reports: openReports,
@@ -157,6 +163,9 @@ class DashboardService {
       open_alerts: openAlerts,
       critical_alerts: criticalAlerts,
       transactions_on_hold: pendingPayouts,
+      open_support: openSupport,
+      business_checks: businessChecks,
+      flagged_comments: flaggedComments,
     };
   }
 
@@ -187,7 +196,7 @@ class DashboardService {
         { $sort: { _id: 1 } },
       ]),
       Transaction.aggregate([
-        { $match: { created_at: { $gte: start }, status: { $in: ['verified', 'approved'] } } },
+        { $match: { transaction_type: 'donation', created_at: { $gte: start }, status: { $in: ['verified', 'approved'] } } },
         {
           $group: {
             _id: { $dateToString: { format: '%Y-%m-%d', date: '$created_at' } },

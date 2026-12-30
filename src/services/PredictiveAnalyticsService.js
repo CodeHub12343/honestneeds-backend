@@ -504,7 +504,7 @@ const PredictiveAnalyticsService = {
     };
   },
 
-  _generateForecastRecommendations(forecast, success, depleteionDays, remainingBudget) {
+  _generateForecastRecommendations(forecast, success, depletionDays, remainingBudget) {
     const recommendations = [];
 
     if (success.probability >= 80) {

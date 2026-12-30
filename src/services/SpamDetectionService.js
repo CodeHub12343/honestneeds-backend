@@ -3,6 +3,7 @@
  * Day 5: Protects campaign from abuse
  */
 
+const { sameNetwork } = require('../utils/visitor');
 const mongoose = require('mongoose');
 const winstonLogger = require('../../src/utils/winston');
 
@@ -15,7 +16,7 @@ class SpamDetectionService {
     const oneHourAgo = new Date(Date.now() - 3600000);
 
     const recentShares = await ShareRecord.countDocuments({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
       ip_address: ipAddress,
       created_at: { $gte: oneHourAgo },
     });
@@ -50,7 +51,7 @@ class SpamDetectionService {
     const fiveMinutesAgo = new Date(Date.now() - 300000);
 
     const duplicateShare = await ShareRecord.findOne({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
       ip_address: ipAddress,
       channel,
       created_at: { $gte: fiveMinutesAgo },
@@ -94,7 +95,7 @@ class SpamDetectionService {
     // Check 1: Rapid succession shares (4+ in 10 minutes)
     const tenMinutesAgo = new Date(Date.now() - 600000);
     const rapidShares = await ShareRecord.countDocuments({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
       ip_address: ipAddress,
       created_at: { $gte: tenMinutesAgo },
     });
@@ -146,11 +147,9 @@ class SpamDetectionService {
     }
 
     // Check 4: Geographic anomaly (multiple shares from different IPs same network)
-    const getIPNetwork = (ip) => ip.split('.').slice(0, 3).join('.');
-    const ipNetwork = getIPNetwork(ipAddress);
     const networkShares = await ShareRecord.countDocuments({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
-      ip_address: { $regex: `^${ipNetwork}\\.` },
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
+      ip_address: sameNetwork(ipAddress),
       created_at: { $gte: tenMinutesAgo },
     });
 
@@ -289,7 +288,7 @@ class SpamDetectionService {
     const ShareRecord = require('../../src/models/Share').ShareRecord;
 
     const shares = await ShareRecord.find({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
       requires_review: true,
     })
       .sort({ suspended_at: -1 })
@@ -297,7 +296,7 @@ class SpamDetectionService {
       .skip(offset);
 
     const total = await ShareRecord.countDocuments({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
       requires_review: true,
     });
 
@@ -319,21 +318,21 @@ class SpamDetectionService {
     const ShareRecord = require('../../src/models/Share').ShareRecord;
 
     const totalShares = await ShareRecord.countDocuments({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
     });
 
     const suspiciousShares = await ShareRecord.countDocuments({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
       requires_review: true,
     });
 
     const revokedShares = await ShareRecord.countDocuments({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
       status: 'invalid',
     });
 
     const botShares = await ShareRecord.countDocuments({
-      campaign_id: mongoose.Types.ObjectId(campaignId),
+      campaign_id: new mongoose.Types.ObjectId(campaignId),
       is_bot: true,
     });
 

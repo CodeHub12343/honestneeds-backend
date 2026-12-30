@@ -90,7 +90,7 @@ class ReferralUrlService {
       const shareRecord = await ShareRecord.findOne({
         referral_code: cleanCode,
         campaign_id: campaignId,
-      }).populate('supporter_id', '_id email name');
+      }).populate('supporter_id', '_id');
 
       if (!shareRecord) {
         winstonLogger.warn('Share record not found for referral code', {
@@ -211,7 +211,7 @@ class ReferralUrlService {
       const shareRecord = await ShareRecord.findOne({
         referral_code: cleanCode,
         campaign_id: campaignId,
-      }).populate('supporter_id', '_id email name');
+      }).populate('supporter_id', '_id');
 
       if (!shareRecord) {
         throw {
@@ -233,7 +233,7 @@ class ReferralUrlService {
         return {
           success: true,
           stats: {
-            totalClicks: sharRecord.clicks || 0,
+            totalClicks: shareRecord.clicks || 0,
             totalVisits: 0,
             totalConversions: 0,
             conversionRate: 0,

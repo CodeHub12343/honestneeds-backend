@@ -219,7 +219,6 @@ class DonationService {
           })),
           topDonors: m.topDonors.map((d) => ({
             donorName: d.donorName,
-            donorEmail: d.donorEmail,
             totalAmount: (d.amountCents / 100).toFixed(2),
             count: d.count,
             firstDonation: d.firstDonation,
@@ -342,13 +341,11 @@ class DonationService {
     try {
       const donation = await Transaction.findById(donationId)
         .populate('campaign_id', 'title description creator_id tax_deductible tax_id')
-        .populate('supporter_id', 'email full_name')
-        .populate('creator_id', 'full_name email');
+        .populate('supporter_id', 'email display_name')
+        .populate('creator_id', 'display_name');
 
       if (!donation) {
-        const error = new Error('Donation not found');
-        error.statusCode = 404;
-        throw error;
+        throw new Error('TRANSACTION_NOT_FOUND: not theirs');
       }
 
       // F-5: null-guard populated refs (donor may have been deleted).
@@ -358,9 +355,7 @@ class DonationService {
 
       // Authorization: owner or admin
       if (!supporter || supporter._id.toString() !== userId.toString()) {
-        const error = new Error('Can only view own receipts');
-        error.statusCode = 403;
-        throw error;
+        throw new Error('TRANSACTION_NOT_FOUND: not theirs');
       }
 
       const campaignTitle = campaign?.title || 'Unknown campaign';
@@ -373,12 +368,11 @@ class DonationService {
       const receipt = {
         receiptNumber: donation.transaction_id,
         receiptDate: donation.created_at,
-        donorName: supporter.full_name || 'Donor',
+        donorName: supporter.display_name || 'Donor',
         donorEmail: supporter.email || null,
         campaignTitle,
         campaignDescription: campaign?.description || null,
-        creatorName: creator?.full_name || 'Campaign creator',
-        creatorEmail: creator?.email || null,
+        creatorName: creator?.display_name || 'Campaign creator',
         donationAmount: {
           gross_cents: donation.amount_cents,
           gross_dollars: (donation.amount_cents / 100).toFixed(2),
@@ -410,97 +404,6 @@ class DonationService {
   }
 
   /**
-   * Process donation refund
-   * @param {string} donationId - Transaction ID to refund
-   * @param {string} userId - User requesting refund (must be admin or creator)
-   * @param {object} options - Refund options
-   * @returns {object} Refund result
-   */
-  static async refundDonation(donationId, userId, options = {}) {
-    try {
-      const { reason = 'Requested refund', notifyDonor = true } = options;
-
-      const donation = await Transaction.findById(donationId);
-      if (!donation) {
-        const error = new Error('Donation not found');
-        error.statusCode = 404;
-        throw error;
-      }
-
-      // Authorization: only creator or admin can refund
-      const user = await User.findById(userId);
-      if (!user.roles.includes('admin') && donation.creator_id.toString() !== userId.toString()) {
-        const error = new Error('Only creator or admin can refund donations');
-        error.statusCode = 403;
-        throw error;
-      }
-
-      // Validation: can only refund verified or pending donations
-      if (!['verified', 'pending'].includes(donation.status)) {
-        const error = new Error(`Cannot refund donation with status: ${donation.status}`);
-        error.statusCode = 400;
-        throw error;
-      }
-
-      // Validation: cannot refund if already refunded
-      if (donation.refunded_at) {
-        const error = new Error('Donation already refunded');
-        error.statusCode = 400;
-        throw error;
-      }
-
-      // Update donation with refund details
-      donation.status = 'refunded';
-      donation.refund_reason = reason;
-      donation.refunded_by = userId;
-      donation.refunded_at = new Date();
-      donation.notes.push({
-        timestamp: new Date(),
-        action: 'refunded',
-        detail: reason,
-        performed_by: userId
-      });
-
-      await donation.save();
-
-      // Log refund
-      winstonLogger.info(`Refund processed for donation ${donationId}`, {
-        refundedBy: userId,
-        reason,
-        amount: donation.amount_cents / 100
-      });
-
-      // Notify donor about refund if requested
-      if (notifyDonor) {
-        const donor = await User.findById(donation.supporter_id);
-        const emailService = require('./emailService');
-        if (emailService && donor?.email) {
-          await emailService.sendRefundEmail(donor.email, {
-            donationId: donation.transaction_id,
-            amount: (donation.amount_cents / 100).toFixed(2),
-            reason,
-            date: new Date()
-          }).catch(err => winstonLogger.warn('Refund email send failed', err));
-        }
-      }
-
-      return {
-        success: true,
-        data: {
-          donationId: donation.transaction_id,
-          status: 'refunded',
-          refundedAmount: (donation.amount_cents / 100).toFixed(2),
-          refundDate: donation.refunded_at,
-          reason
-        }
-      };
-    } catch (error) {
-      winstonLogger.error(`Refund error: ${error.message}`);
-      throw error;
-    }
-  }
-
-  /**
    * Export donations (CSV/JSON)
    * @param {string} userId - User requesting export (must be admin or creator)
    * @param {object} options - Export options
@@ -512,7 +415,7 @@ class DonationService {
 
       // Authorization: only admin or creator can export
       const user = await User.findById(userId);
-      if (!user.roles.includes('admin')) {
+      if (user?.role !== 'admin') {
         const error = new Error('Only admins can export donations');
         error.statusCode = 403;
         throw error;
@@ -532,8 +435,8 @@ class DonationService {
       // Fetch donations
       const donations = await Transaction.find(query)
         .populate('campaign_id', 'title')
-        .populate('supporter_id', 'email full_name')
-        .populate('creator_id', 'full_name')
+        .populate('supporter_id', 'email display_name')
+        .populate('creator_id', 'display_name')
         .sort({ created_at: -1 })
         .lean();
 
@@ -541,13 +444,13 @@ class DonationService {
       const exportData = donations.map(d => ({
         transactionId: d.transaction_id,
         date: d.created_at,
-        donor: d.supporter_id?.full_name || 'Deleted user',
+        donor: d.supporter_id?.display_name || 'Deleted user',
         donorEmail: d.supporter_id?.email || null,
         campaign: d.campaign_id?.title || 'Unknown campaign',
-        creator: d.creator_id?.full_name || 'Unknown creator',
+        creator: d.creator_id?.display_name || 'Unknown creator',
         amountGross: (d.amount_cents / 100).toFixed(2),
-        platformFee: (d.platform_fee_cents / 100).toFixed(2),
-        amountNet: (d.net_amount_cents / 100).toFixed(2),
+        platformFee: ((d.platform_fee_cents || 0) / 100).toFixed(2),
+        amountNet: ((d.net_amount_cents ?? d.amount_cents) / 100).toFixed(2),
         paymentMethod: d.payment_method,
         status: d.status
       }));
@@ -587,7 +490,8 @@ class DonationService {
         paymentMethod = null,
         startDate = null,
         endDate = null,
-        sortBy = '-created_at'
+        sortBy = '-created_at',
+        withDonor = false
       } = filters;
 
       // Validate pagination
@@ -605,7 +509,8 @@ class DonationService {
         query.campaign_id = campaignId;
       }
       if (status) {
-        query.status = Array.isArray(status) ? { $in: status } : status;
+        // Older records say 'failed' for a gift that never arrived.
+        query.status = Array.isArray(status) ? { $in: status } : status === 'rejected' ? { $in: ['rejected', 'failed'] } : status;
       }
       if (paymentMethod) {
         query.payment_method = paymentMethod;
@@ -622,7 +527,7 @@ class DonationService {
       const total = await Transaction.countDocuments(query);
       const donations = await Transaction.find(query)
         .populate('campaign_id', 'title')
-        .populate('supporter_id', 'email full_name')
+        .populate('supporter_id', 'display_name')
         .sort(sortBy)
         .skip(skip)
         .limit(limitNum)
@@ -646,7 +551,13 @@ class DonationService {
             campaignId: d.campaign_id?._id || d.campaign_id || null,
             campaignTitle: d.campaign_id?.title || 'Unknown campaign',
             amount: d.amount_cents,
-            status: d.status,
+            platformFee: d.platform_fee_cents || 0,
+            netAmount: d.net_amount_cents ?? d.amount_cents,
+            status: d.status === 'failed' ? 'rejected' : d.status,
+            statusReason: d.rejection_reason || null,
+            verifiedAt: d.verified_at || null,
+            paymentSentAt: d.payment_sent_at || null,
+            ...(withDonor && { donorName: d.supporter_id?.display_name || 'Someone' }),
             paymentMethod: d.payment_method,
             // CE-2: refund-request state for the donor dashboard list view.
             refundRequestStatus: d.refund_request?.status && d.refund_request.status !== 'none'
@@ -669,73 +580,6 @@ class DonationService {
         message: 'Failed to list donations',
         error: error.message
       };
-    }
-  }
-
-  /**
-   * Get donation by ID (for detail view)
-   * @param {string} donationId - Donation ID
-   * @param {string} userId - Current user ID
-   * @param {boolean} isAdmin - Is user admin
-   * @returns {object} Donation details
-   */
-  static async getDonationById(donationId, userId, isAdmin = false) {
-    try {
-      const donation = await Transaction.findById(donationId)
-        .populate('campaign_id', 'title description')
-        .populate('supporter_id', 'full_name email');
-
-      if (!donation) {
-        throw {
-          statusCode: 404,
-          message: 'Donation not found'
-        };
-      }
-
-      // F-5: null-guard populated refs (donor/campaign may have been deleted).
-      const supporter = donation.supporter_id;
-      const campaign = donation.campaign_id;
-
-      // Check access: owner or admin
-      if (!isAdmin && (!supporter || supporter._id.toString() !== userId.toString())) {
-        throw {
-          statusCode: 403,
-          message: 'You can only view your own donations'
-        };
-      }
-
-      return {
-        success: true,
-        data: {
-          id: donation._id,
-          transactionId: donation.transaction_id,
-          campaignId: campaign?._id || donation.campaign_id || null,
-          campaignTitle: campaign?.title || 'Unknown campaign',
-          donorName: supporter?.full_name || 'Deleted user',
-          donorEmail: supporter?.email || null,
-          amount: (donation.amount_cents / 100).toFixed(2),
-          fee: (donation.platform_fee_cents / 100).toFixed(2),
-          netAmount: (donation.net_amount_cents / 100).toFixed(2),
-          status: donation.status,
-          paymentMethod: donation.payment_method,
-          message: donation.notes.find(n => n.action === 'message')?.details?.message || '',
-          // CE-2 / CE-7: surface refund-request state for the donor dashboard.
-          refundRequest: donation.refund_request?.status && donation.refund_request.status !== 'none'
-            ? {
-                status: donation.refund_request.status,
-                reason: donation.refund_request.reason,
-                requestedAt: donation.refund_request.requested_at,
-                decidedAt: donation.refund_request.decided_at,
-                decisionNote: donation.refund_request.decision_note,
-              }
-            : null,
-          canRequestRefund: ['pending', 'verified'].includes(donation.status) &&
-            (!donation.refund_request || ['none', 'declined'].includes(donation.refund_request.status)),
-          date: donation.created_at
-        }
-      };
-    } catch (error) {
-      throw error;
     }
   }
 
@@ -763,7 +607,7 @@ class DonationService {
           netRevenue,
           donationCount: totalDonations,
           avgDonation: totalDonations > 0 ? Math.round(totalAmount / totalDonations) : 0,
-          uniqueDonors: new Set(donations.map(d => d.supporter_id.toString())).size
+          uniqueDonors: new Set(donations.map(d => String(d.supporter_id))).size
         }
       };
     } catch (error) {

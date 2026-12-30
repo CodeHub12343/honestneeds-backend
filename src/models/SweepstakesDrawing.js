@@ -33,7 +33,6 @@ const sweepstakesDrawingSchema = new mongoose.Schema(
     drawingDate: {
       type: Date,
       required: true,
-      index: true,
     },
 
     // Prize information

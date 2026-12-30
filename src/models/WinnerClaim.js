@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const dropOldIndex = require('../utils/dropOldIndex');
 const Schema = mongoose.Schema;
 
 /**
@@ -49,21 +50,28 @@ const winnerClaimSchema = new Schema(
       default: 'bank_transfer',
     },
 
-    // Account details for payment (encrypted in production)
+    // Account details for payment. The two numbers are encrypted, and removed once the
+    // prize is paid or the claim is over; only the last four digits stay.
     paymentDetails: {
       accountName: String,
       accountNumber: String,
       routingNumber: String,
       bankName: String,
-      // Note: In production, these would be encrypted using crypto module
+      accountLast4: String,
     },
+
+    // What the winner confirmed when claiming
+    residenceState: { type: String, default: null },
+    confirmedAdult: { type: Boolean, default: false },
+
+    // Turned down for good, so the prize can go to someone else
+    final: { type: Boolean, default: false },
 
     // Claim Status Flow
     status: {
       type: String,
       enum: ['pending', 'approved', 'claimed', 'rejected', 'expired'],
       default: 'pending',
-      index: true,
     },
 
     // Claim Timeline
@@ -81,7 +89,7 @@ const winnerClaimSchema = new Schema(
 
     approvedByAdmin: {
       type: Schema.Types.ObjectId,
-      ref: 'Admin',
+      ref: 'User',
       default: null,
     },
 
@@ -106,9 +114,7 @@ const winnerClaimSchema = new Schema(
     transactionId: {
       type: String,
       default: null,
-      // Reference to payment processor transaction
-      unique: true,
-      sparse: true,
+      // Reference to payment processor transaction (unique once it has one, see below)
     },
 
     // Verification
@@ -126,7 +132,6 @@ const winnerClaimSchema = new Schema(
     createdAt: {
       type: Date,
       default: Date.now,
-      index: true,
     },
 
     updatedAt: {
@@ -134,12 +139,6 @@ const winnerClaimSchema = new Schema(
       default: Date.now,
     },
 
-    expiresAt: {
-      type: Date,
-      // Claim expires if not completed by deadline
-      // Set when claim is created (usually 30 days)
-      index: true,
-    },
   },
   {
     timestamps: true,
@@ -148,51 +147,25 @@ const winnerClaimSchema = new Schema(
 );
 
 // Indexes
-winnerClaimSchema.index({ sweepstakesId: 1, winnerId: 1 });
+winnerClaimSchema.index({ sweepstakesId: 1, winnerId: 1 }, { name: 'one_claim_per_winner', unique: true });
 winnerClaimSchema.index({ status: 1 });
 winnerClaimSchema.index({ createdAt: -1 });
-winnerClaimSchema.index({ expiresAt: 1 });
+// Only real transaction ids have to differ. Claims start without one, and counting
+// those as equal would stop every winner after the first from claiming.
+winnerClaimSchema.index(
+  { transactionId: 1 },
+  { name: 'one_claim_per_transaction', unique: true, partialFilterExpression: { transactionId: { $type: 'string' } } }
+);
 
 // Virtual for formatted prize amount
 winnerClaimSchema.virtual('prizeAmountDollars').get(function () {
   return (this.prizeAmount / 100).toFixed(2);
 });
 
-// Method to check if claim is expired
-winnerClaimSchema.methods.isExpired = function () {
-  return this.expiresAt && new Date() > this.expiresAt && this.status === 'pending';
-};
+const WinnerClaim = mongoose.model('WinnerClaim', winnerClaimSchema);
 
-// Method to mark as expired
-winnerClaimSchema.methods.markAsExpired = async function () {
-  if (this.isExpired()) {
-    this.status = 'expired';
-    return this.save();
-  }
-  return this;
-};
+// Remove the earlier versions of the rules above.
+dropOldIndex(WinnerClaim, 'transactionId_1');
+dropOldIndex(WinnerClaim, 'sweepstakesId_1_winnerId_1');
 
-// Static method to find active claim for sweepstakes
-winnerClaimSchema.statics.findActiveClaim = async function (sweepstakesId, winnerId) {
-  return this.findOne({
-    sweepstakesId,
-    winnerId,
-    status: { $in: ['pending', 'approved'] },
-  });
-};
-
-// Static method to create claim
-winnerClaimSchema.statics.createClaim = async function (sweepstakesData, userData) {
-  const claim = new this({
-    sweepstakesId: sweepstakesData._id,
-    winnerId: userData._id,
-    winnerEmail: userData.email,
-    prizeAmount: sweepstakesData.prizeAmount,
-    claimedAt: new Date(),
-    expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days from now
-  });
-
-  return claim.save();
-};
-
-module.exports = mongoose.model('WinnerClaim', winnerClaimSchema);
+module.exports = WinnerClaim;

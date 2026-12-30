@@ -88,9 +88,7 @@ class CampaignMetricsService {
     if (!user) return 'Anonymous';
     return (
       user.display_name ||
-      [user.first_name, user.last_name].filter(Boolean).join(' ') ||
-      user.email ||
-      'Anonymous'
+      'Someone'
     );
   }
 
@@ -128,7 +126,6 @@ class CampaignMetricsService {
       display_name: { $arrayElemAt: ['$donor.display_name', 0] },
       first_name: { $arrayElemAt: ['$donor.first_name', 0] },
       last_name: { $arrayElemAt: ['$donor.last_name', 0] },
-      email: { $arrayElemAt: ['$donor.email', 0] },
     };
 
     const [agg] = await Transaction.aggregate([
@@ -261,7 +258,6 @@ class CampaignMetricsService {
       })),
       topDonors: ((agg && agg.topDonors) || []).map((d) => ({
         donorName: CampaignMetricsService._donorName(d.donor),
-        donorEmail: d.donor ? d.donor.email || null : null,
         amountCents: d.amountCents,
         count: d.count,
         firstDonation: d.firstDonation,

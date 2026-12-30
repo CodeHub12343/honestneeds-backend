@@ -68,5 +68,19 @@ const GiveawayClaimSchema = new mongoose.Schema(
 GiveawayClaimSchema.index({ giveaway_id: 1, winner_id: 1 }, { unique: true });
 GiveawayClaimSchema.index({ winner_id: 1, status: 1 });
 
+/**
+ * The prizes a business has really sent, and what they were worth in cents.
+ * `during` narrows it to prizes sent in a period.
+ */
+GiveawayClaimSchema.statics.sentBy = async function sentBy(businessId, during = null) {
+  const [sent] = await this.aggregate([
+    { $match: { business_id: new mongoose.Types.ObjectId(String(businessId)), status: { $in: ['shipped', 'redeemed', 'fulfilled'] } } },
+    ...(during ? [{ $set: { at: { $ifNull: ['$fulfilled_at', '$claimed_at'] } } }, { $match: { at: during } }] : []),
+    { $lookup: { from: mongoose.model('BusinessGiveaway').collection.name, localField: 'giveaway_id', foreignField: '_id', as: 'giveaway' } },
+    { $group: { _id: null, count: { $sum: 1 }, value: { $sum: { $ifNull: [{ $first: '$giveaway.estimated_value_cents' }, 0] } } } },
+  ]);
+  return { count: sent?.count || 0, value: sent?.value || 0 };
+};
+
 module.exports = mongoose.model('GiveawayClaim', GiveawayClaimSchema);
 module.exports.CLAIM_WINDOW_DAYS = CLAIM_WINDOW_DAYS;

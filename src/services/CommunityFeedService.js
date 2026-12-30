@@ -1,10 +1,9 @@
 /**
  * CommunityFeedService — Facebook-style user posts + feed.
  *
- * - Create path runs the body through AIModerationService; a `flag`-level
- *   verdict puts the post into `flagged` status (visible only to author +
- *   moderators) so legitimate authors don't lose their draft but the public
- *   feed is protected.
+ * - Every post and comment goes through AIModerationService. `blocked` is refused
+ *   with a plain message; `flagged` is published and left in the staff review
+ *   queue, where upholding the flag removes it (see AIModerationService.review).
  * - Media attach: `video_id` references MUST belong to a Video the author
  *   owns (prevents hotlinking someone else's video into another author's
  *   post). Image URLs are stored verbatim — they come from the user's
@@ -14,12 +13,15 @@
  * - Feed cursor: `${created_at.ms}_${_id}` for stability under writes.
  */
 
+const mongoose = require('mongoose');
 const CommunityPost = require('../models/CommunityPost');
 const CommunityPostLike = require('../models/CommunityPostLike');
 const CommunityPostComment = require('../models/CommunityPostComment');
 const Video = require('../models/Video');
 const AIModerationService = require('./AIModerationService');
+const AIModerationResult = require('../models/AIModerationResult');
 const AuditLogger = require('./AuditLogger');
+const NotificationDispatcher = require('./NotificationDispatcher');
 const winstonLogger = require('../utils/winstonLogger');
 
 const MAX_BODY = 5000;
@@ -34,6 +36,60 @@ class CommunityPostError extends Error {
   }
 }
 
+const notFound = (what) =>
+  new CommunityPostError(
+    `This ${what} is no longer here.`,
+    404,
+    what === 'post' ? 'COMMUNITY_POST_NOT_FOUND' : 'COMMUNITY_COMMENT_NOT_FOUND'
+  );
+
+function assertId(id, what) {
+  if (typeof id !== 'string' && !(id instanceof mongoose.Types.ObjectId)) throw notFound(what);
+  if (!mongoose.isObjectIdOrHexString(id)) throw notFound(what);
+}
+
+/** A page marker is `<ms>_<id>`. Anything else starts from the beginning. */
+function readCursor(cursor) {
+  const [ms, id] = String(cursor || '').split('_');
+  const at = new Date(Number(ms));
+  return Number(ms) > 0 && !Number.isNaN(at.getTime()) && mongoose.isObjectIdOrHexString(id) ? { at, id } : null;
+}
+
+/** A post people can see and answer. Community-only posts need a login. */
+async function visiblePost(postId, viewerId) {
+  assertId(postId, 'post');
+  const post = await CommunityPost.findOne({ _id: postId, status: 'published' }).select('_id author_id visibility');
+  if (!post || (post.visibility !== 'public' && !viewerId)) throw notFound('post');
+  return post;
+}
+
+/** Refuses banned content. Returns the review record's id when staff should look. */
+async function checkWords(content, targetType, userId) {
+  let verdict = null;
+  try {
+    verdict = await AIModerationService.moderateText({ content, targetType, userId, persist: true });
+  } catch (err) {
+    // A broken checker must never stop people from posting.
+    winstonLogger.warn('CommunityFeedService: moderation call failed, publishing anyway', { message: err.message });
+  }
+  if (verdict?.decision === 'blocked') {
+    throw new CommunityPostError(
+      'This goes against our community rules, so it wasn’t posted. Change the wording and try again.',
+      422,
+      'COMMUNITY_CONTENT_BLOCKED'
+    );
+  }
+  return {
+    flagged: verdict?.decision === 'flagged',
+    score: typeof verdict?.risk_score === 'number' ? verdict.risk_score : null,
+    terms: verdict?.flagged_terms || [],
+    link: (id) =>
+      verdict?.id
+        ? AIModerationResult.updateOne({ _id: verdict.id }, { $set: { target_id: String(id) } }).catch(() => {})
+        : null,
+  };
+}
+
 async function validateAndNormaliseMedia(media, authorId) {
   const list = Array.isArray(media) ? media.slice(0, MAX_MEDIA) : [];
   const out = [];
@@ -44,18 +100,18 @@ async function validateAndNormaliseMedia(media, authorId) {
       if (!/^https:\/\//i.test(url) || url.length > 2048) continue;
       out.push({ kind: 'image', image_url: url, video_id: null });
     } else if (m.kind === 'video') {
-      if (!m.video_id) continue;
+      if (!m.video_id || !mongoose.isObjectIdOrHexString(m.video_id)) continue;
       const v = await Video.findOne({ _id: m.video_id, owner_id: authorId }).select('_id status');
       if (!v) {
         throw new CommunityPostError(
-          'You can only attach videos you own',
+          'You can only add your own videos.',
           403,
           'COMMUNITY_POST_FOREIGN_VIDEO'
         );
       }
-      if (v.status === 'removed' || v.status === 'rejected') {
+      if (v.status !== 'published') {
         throw new CommunityPostError(
-          'That video is not available to attach',
+          'That video isn’t ready to share yet. Wait until it’s approved, then add it.',
           409,
           'COMMUNITY_POST_INVALID_VIDEO'
         );
@@ -69,48 +125,30 @@ async function validateAndNormaliseMedia(media, authorId) {
 class CommunityFeedService {
   static async createPost({ authorId, body, media = [], visibility = 'public', req = null }) {
     if (!body || typeof body !== 'string' || !body.trim()) {
-      throw new CommunityPostError('Post body is required', 400, 'COMMUNITY_POST_EMPTY');
+      throw new CommunityPostError('Write something before you post.', 400, 'COMMUNITY_POST_EMPTY');
     }
-    const safeBody = body.trim().slice(0, MAX_BODY);
-    const safeVisibility = ['public', 'community'].includes(visibility) ? visibility : 'public';
+    if (body.trim().length > MAX_BODY) {
+      throw new CommunityPostError(`Keep your post under ${MAX_BODY.toLocaleString('en-US')} characters.`, 400, 'COMMUNITY_POST_TOO_LONG');
+    }
+    const safeBody = body.trim();
+    const safeVisibility = visibility === 'public' ? 'public' : 'community';
     const normalisedMedia = await validateAndNormaliseMedia(media, authorId);
 
-    // AI moderation — soft. A flagged post publishes as `flagged`, not
-    // `published`, so the public feed never shows it until an admin acts.
-    let modStatus = 'approved';
-    let aiFlags = [];
-    let aiRiskScore = null;
-    try {
-      const verdict = await AIModerationService.moderateText({
-        content: safeBody,
-        targetType: 'community_post',
-        userId: authorId,
-        persist: true,
-      });
-      aiFlags = verdict?.flags || [];
-      aiRiskScore = typeof verdict?.risk_score === 'number' ? verdict.risk_score : null;
-      if (verdict && (verdict.decision === 'reject' || verdict.decision === 'flag')) {
-        modStatus = 'flagged';
-      }
-    } catch (err) {
-      // Never let AI outage block posting — just skip the flag.
-      winstonLogger.warn('CommunityFeedService: moderation call failed, publishing anyway', {
-        message: err.message,
-      });
-    }
+    const check = await checkWords(safeBody, 'community_post', authorId);
 
     const doc = await CommunityPost.create({
       author_id: authorId,
       body: safeBody,
       media: normalisedMedia,
       visibility: safeVisibility,
-      status: modStatus === 'flagged' ? 'flagged' : 'published',
+      status: 'published',
       moderation: {
-        review_status: modStatus,
-        ai_flags: aiFlags,
-        ai_risk_score: aiRiskScore,
+        review_status: check.flagged ? 'flagged' : 'approved',
+        ai_flags: check.terms,
+        ai_risk_score: check.score,
       },
     });
+    await check.link(doc._id);
 
     await AuditLogger.record({
       req,
@@ -118,7 +156,7 @@ class CommunityFeedService {
       action: 'community_post.created',
       entityType: 'CommunityPost',
       entityId: doc._id,
-      metadata: { visibility: safeVisibility, flagged: modStatus === 'flagged' },
+      metadata: { visibility: safeVisibility, flagged: check.flagged },
     });
 
     return doc;
@@ -126,21 +164,15 @@ class CommunityFeedService {
 
   static async listFeed({ cursor = null, limit = 20, viewerId = null } = {}) {
     const safeLimit = Math.min(Math.max(1, limit), 50);
+    const from = readCursor(cursor);
     const filter = {
       status: 'published',
       // Signed-out viewers only see public posts; signed-in see public +
       // community. Followers-only visibility is a future wave.
       visibility: viewerId ? { $in: ['public', 'community'] } : 'public',
     };
-    if (cursor) {
-      const [tsMs, idStr] = String(cursor).split('_');
-      const ts = Number(tsMs);
-      if (ts > 0) {
-        filter.$or = [
-          { created_at: { $lt: new Date(ts) } },
-          { created_at: new Date(ts), _id: { $lt: idStr } },
-        ];
-      }
+    if (from) {
+      filter.$or = [{ created_at: { $lt: from.at } }, { created_at: from.at, _id: { $lt: from.id } }];
     }
     const items = await CommunityPost.find(filter)
       .sort({ created_at: -1, _id: -1 })
@@ -171,6 +203,8 @@ class CommunityFeedService {
     const safe = page.map((p) => {
       // eslint-disable-next-line no-unused-vars
       const { moderation, ...rest } = p;
+      // A video taken down since then would only show a broken player.
+      rest.media = (rest.media || []).filter((m) => m.kind !== 'video' || m.video_id?.status === 'published');
       return { ...rest, liked_by_viewer: likedSet.has(String(p._id)) };
     });
     return { items: safe, next_cursor: nextCursor, limit: safeLimit };
@@ -182,32 +216,28 @@ class CommunityFeedService {
    * authoritative counter and is kept in sync via a $inc.
    */
   static async toggleLike({ postId, userId, req = null }) {
-    const post = await CommunityPost.findById(postId).select('_id status');
-    if (!post || post.status === 'removed') {
-      throw new CommunityPostError('Post not found', 404, 'COMMUNITY_POST_NOT_FOUND');
-    }
+    const post = await visiblePost(postId, userId);
 
     // Try to unlike first (delete returns deletedCount). If nothing was there,
     // insert the like. The unique index on (post_id, user_id) prevents double
     // likes from racing clients.
     const removed = await CommunityPostLike.deleteOne({ post_id: post._id, user_id: userId });
     if (removed.deletedCount > 0) {
-      const updated = await CommunityPost.findByIdAndUpdate(
-        post._id,
+      const updated = await CommunityPost.findOneAndUpdate(
+        { _id: post._id, like_count: { $gt: 0 } },
         { $inc: { like_count: -1 } },
         { new: true }
       ).select('like_count');
-      // like_count has a min: 0 guard at the schema level, but just in case a
-      // concurrent delete slipped past, clamp defensively.
-      const likeCount = Math.max(0, updated?.like_count || 0);
-      return { liked: false, like_count: likeCount };
+      return { liked: false, like_count: updated?.like_count || 0 };
     }
 
     try {
       await CommunityPostLike.create({ post_id: post._id, user_id: userId });
     } catch (err) {
-      // Duplicate key — someone else got there first. Treat as idempotent.
       if (err.code !== 11000) throw err;
+      // The same person's other tap got here first, and has already been counted.
+      const now = await CommunityPost.findById(post._id).select('like_count').lean();
+      return { liked: true, like_count: now?.like_count || 1 };
     }
     const updated = await CommunityPost.findByIdAndUpdate(
       post._id,
@@ -226,18 +256,13 @@ class CommunityFeedService {
     return { liked: true, like_count: updated?.like_count || 1 };
   }
 
-  static async listComments({ postId, cursor = null, limit = 30 }) {
+  static async listComments({ postId, cursor = null, limit = 30, viewerId = null }) {
+    await visiblePost(postId, viewerId);
+    const from = readCursor(cursor);
     const safeLimit = Math.min(Math.max(1, limit), 100);
     const filter = { post_id: postId, status: 'published' };
-    if (cursor) {
-      const [tsMs, idStr] = String(cursor).split('_');
-      const ts = Number(tsMs);
-      if (ts > 0) {
-        filter.$or = [
-          { created_at: { $gt: new Date(ts) } },
-          { created_at: new Date(ts), _id: { $gt: idStr } },
-        ];
-      }
+    if (from) {
+      filter.$or = [{ created_at: { $gt: from.at } }, { created_at: from.at, _id: { $gt: from.id } }];
     }
     const items = await CommunityPostComment.find(filter)
       .sort({ created_at: 1, _id: 1 })
@@ -255,42 +280,24 @@ class CommunityFeedService {
 
   static async createComment({ postId, authorId, body, req = null }) {
     if (!body || typeof body !== 'string' || !body.trim()) {
-      throw new CommunityPostError('Comment body is required', 400, 'COMMUNITY_COMMENT_EMPTY');
+      throw new CommunityPostError('Write a comment first.', 400, 'COMMUNITY_COMMENT_EMPTY');
     }
-    const post = await CommunityPost.findById(postId).select('_id status');
-    if (!post || post.status === 'removed') {
-      throw new CommunityPostError('Post not found', 404, 'COMMUNITY_POST_NOT_FOUND');
+    if (body.trim().length > 1000) {
+      throw new CommunityPostError('Keep your comment under 1,000 characters.', 400, 'COMMUNITY_COMMENT_TOO_LONG');
     }
-    const safeBody = body.trim().slice(0, 1000);
+    const post = await visiblePost(postId, authorId);
+    const safeBody = body.trim();
 
-    // Soft AI moderation — a flagged comment still saves but as `removed` so
-    // it never reaches the thread. The author sees their own send succeed to
-    // avoid giving the moderator a hint about the ruleset.
-    let modStatus = 'published';
-    try {
-      const verdict = await AIModerationService.moderateText({
-        content: safeBody,
-        targetType: 'community_comment',
-        userId: authorId,
-        persist: true,
-      });
-      if (verdict && (verdict.decision === 'reject' || verdict.decision === 'flag')) {
-        modStatus = 'removed';
-      }
-    } catch (err) {
-      // Never let AI outage block posting.
-    }
+    const check = await checkWords(safeBody, 'community_comment', authorId);
 
     const doc = await CommunityPostComment.create({
       post_id: post._id,
       author_id: authorId,
       body: safeBody,
-      status: modStatus,
+      status: 'published',
     });
-
-    if (modStatus === 'published') {
-      await CommunityPost.updateOne({ _id: post._id }, { $inc: { comment_count: 1 } });
-    }
+    await check.link(doc._id);
+    await CommunityPost.updateOne({ _id: post._id }, { $inc: { comment_count: 1 } });
 
     await AuditLogger.record({
       req,
@@ -298,16 +305,26 @@ class CommunityFeedService {
       action: 'community_post.commented',
       entityType: 'CommunityPostComment',
       entityId: doc._id,
-      metadata: { post_id: String(post._id), status: modStatus },
+      metadata: { post_id: String(post._id), flagged: check.flagged },
     });
 
     const populated = await CommunityPostComment.findById(doc._id)
       .populate('author_id', 'display_name username avatar_url verified')
       .lean();
+
+    if (String(post.author_id) !== String(authorId)) {
+      const name = populated?.author_id?.display_name || 'Someone';
+      NotificationDispatcher.notify({
+        userId: post.author_id,
+        type: 'post_comment_received',
+        data: { actor_name: name, post_id: String(post._id), preview: safeBody.slice(0, 140) },
+      });
+    }
     return populated;
   }
 
   static async deleteComment({ commentId, actorId, isAdmin = false, req = null }) {
+    assertId(commentId, 'comment');
     const guard = isAdmin
       ? { _id: commentId, status: 'published' }
       : { _id: commentId, author_id: actorId, status: 'published' };
@@ -317,7 +334,7 @@ class CommunityFeedService {
       { new: true }
     );
     if (!updated) {
-      throw new CommunityPostError('Comment not found', 404, 'COMMUNITY_COMMENT_NOT_FOUND');
+      throw notFound('comment');
     }
     await CommunityPost.updateOne(
       { _id: updated.post_id, comment_count: { $gt: 0 } },
@@ -334,6 +351,7 @@ class CommunityFeedService {
   }
 
   static async softDelete({ postId, actorId, isAdmin = false, req = null }) {
+    assertId(postId, 'post');
     const guard = isAdmin
       ? { _id: postId, status: { $ne: 'removed' } }
       : { _id: postId, author_id: actorId, status: { $ne: 'removed' } };
@@ -343,7 +361,7 @@ class CommunityFeedService {
       { new: true }
     );
     if (!updated) {
-      throw new CommunityPostError('Post not found', 404, 'COMMUNITY_POST_NOT_FOUND');
+      throw notFound('post');
     }
     await AuditLogger.record({
       req,

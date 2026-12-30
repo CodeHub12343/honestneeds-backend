@@ -184,278 +184,93 @@ class PayoutService {
    * withdrawn/reserved by prior itemized withdrawals).
    * @returns {Promise<{campaign_withdrawals: Array, unallocated_cents: number}>}
    */
-  static async allocateAcrossCampaigns(userId, amountCents) {
-    const mongoose = require('mongoose');
-    const Transaction = require('../models/Transaction');
-    const ShareWithdrawal = require('../models/ShareWithdrawal');
-
-    const uid =
-      typeof userId === 'string' ? new mongoose.Types.ObjectId(userId) : userId;
-
-    // Claimable reward totals per campaign, oldest first. Trust-based: 'owed'
-    // rewards are immediately claimable; legacy 'approved' (cleared from the old
-    // 30-day hold) is still withdrawable.
-    const clearedByCampaign = await Transaction.aggregate([
-      {
-        $match: {
-          supporter_id: uid,
-          transaction_type: 'share_reward',
-          status: { $in: ['owed', 'approved'] },
-        },
-      },
-      {
-        $group: {
-          _id: '$campaign_id',
-          cleared: { $sum: '$amount_cents' },
-          firstAt: { $min: '$created_at' },
-        },
-      },
-      { $sort: { firstAt: 1 } },
-    ]);
-
-    // Already-SETTLED rewards per campaign ('paid'). H-2: settlement is
-    // status-driven — when a creator pays, the underlying rewards flip
-    // owed→paid and LEAVE the `cleared` pool above. So a completed withdrawal
-    // that settled them must NOT be subtracted from `cleared` a second time.
-    // We net completed-committed against `paid` below, exactly as
-    // ShareService.getEarningsLedger does, so the payout gate and this
-    // allocation always agree (previously they didn't → false 500 rejections).
-    const paidAgg = await Transaction.aggregate([
-      {
-        $match: {
-          supporter_id: uid,
-          transaction_type: 'share_reward',
-          status: 'paid',
-        },
-      },
-      { $group: { _id: '$campaign_id', paid: { $sum: '$amount_cents' } } },
-    ]);
-    const paidByCampaign = {};
-    paidAgg.forEach((r) => {
-      if (r._id) paidByCampaign[r._id.toString()] = r.paid || 0;
-    });
-
-    // Per-campaign committed amounts from existing withdrawals, split by state:
-    //   reserved  = in-flight (pending/processing)
-    //   completed = settled records (netted against `paid` to catch only LEGACY
-    //               pre-pivot withdrawals where rewards stayed 'approved')
-    const existing = await ShareWithdrawal.find({
-      user_id: uid,
-      status: { $in: ['pending', 'processing', 'completed'] },
-    }).select('campaign_withdrawals status');
-
-    const reserved = {};
-    const completedCommitted = {};
-    existing.forEach((w) => {
-      const bucket = w.status === 'completed' ? completedCommitted : reserved;
-      (w.campaign_withdrawals || []).forEach((cw) => {
-        if (!cw.campaign_id) return;
-        const k = cw.campaign_id.toString();
-        bucket[k] = (bucket[k] || 0) + (cw.amount_cents || 0);
-      });
-    });
-
-    // Allocate oldest-campaign-first against each campaign's TRUE available:
-    //   available = owed − reserved − max(0, completedCommitted − paid)
-    let remaining = amountCents;
-    let allocatable = 0;
+  static async allocateAcrossCampaigns(userId, amountCents, session = null) {
+    const SharerLedger = require('./SharerLedger');
+    const { rows, loose } = await SharerLedger.byCampaign(userId, { session });
+    const allocatable = Math.max(0, rows.reduce((n, r) => n + r.available, 0) - loose);
+    let remaining = Math.min(amountCents, allocatable);
     const campaign_withdrawals = [];
-    for (const row of clearedByCampaign) {
-      if (!row._id) continue; // skip rewards with no campaign attribution
-      const k = row._id.toString();
-      const legacyWithdrawn = Math.max(0, (completedCommitted[k] || 0) - (paidByCampaign[k] || 0));
-      const available = Math.max(0, (row.cleared || 0) - (reserved[k] || 0) - legacyWithdrawn);
-      if (available <= 0) continue;
-      allocatable += available;
-      if (remaining <= 0) continue; // keep summing allocatable, stop taking
-      const take = Math.min(available, remaining);
-      campaign_withdrawals.push({
-        campaign_id: row._id,
-        amount_cents: take,
-        status: 'pending',
-      });
+    for (const row of rows) {
+      const take = Math.min(row.available, remaining);
+      if (take <= 0) continue;
+      campaign_withdrawals.push({ campaign_id: row.campaign_id, amount_cents: take, status: 'pending' });
       remaining -= take;
     }
-
-    return {
-      campaign_withdrawals,
-      unallocated_cents: Math.max(0, remaining),
-      allocatable_cents: allocatable,
-    };
+    return { campaign_withdrawals, unallocated_cents: Math.max(0, amountCents - allocatable), allocatable_cents: allocatable };
   }
 
-  static async createPayoutRequest(data) {
+  static async createPayoutRequest({ userId, amountCents, paymentMethod }) {
+    const mongoose = require('mongoose');
+    const crypto = require('crypto');
+    const ShareWithdrawal = require('../models/ShareWithdrawal');
+    const NotificationDispatcher = require('./NotificationDispatcher');
+    const SharerLedger = require('./SharerLedger');
+
+    const payment_details = {
+      bank_transfer: { last4: paymentMethod.bank_account_last_four, accountHolder: paymentMethod.bank_account_holder, accountType: paymentMethod.bank_account_type },
+      mobile_money: { last4: paymentMethod.mobile_number?.slice(-4), accountType: paymentMethod.mobile_money_provider },
+      stripe: { last4: paymentMethod.card_last_four, accountType: paymentMethod.card_brand },
+    }[paymentMethod.type];
+
+    const session = await mongoose.startSession();
+    let claim;
     try {
-      const { userId, amountCents, paymentMethodId } = data;
-      const ShareWithdrawal = require('../models/ShareWithdrawal');
-      const PaymentMethod = require('../models/PaymentMethod');
-      const User = require('../models/User');
-
-      winstonLogger.info('🔍 PayoutService.createPayoutRequest started', {
-        userId,
-        amountCents,
-        paymentMethodId,
-      });
-
-      // Verify user exists
-      const user = await User.findById(userId);
-      if (!user) {
-        throw new Error('User not found');
-      }
-
-      // Get the payment method and ALL its details
-      const paymentMethod = await PaymentMethod.findById(paymentMethodId);
-      if (!paymentMethod) {
-        throw new Error('Payment method not found');
-      }
-
-      // Verify payment method belongs to this user
-      if (paymentMethod.user_id.toString() !== userId.toString()) {
-        throw new Error('Payment method does not belong to this user');
-      }
-
-      // Generate unique withdrawal ID
-      const withdrawalId = `WITHDRAWAL-${new Date().toISOString().split('T')[0]}-${Date.now()}`;
-
-      // Extract payment details from payment method based on type
-      let paymentDetails = {
-        last4: null,
-        accountHolder: null,
-        accountType: null,
-      };
-
-      // Build payment_details based on payment method type
-      if (paymentMethod.type === 'bank_transfer') {
-        paymentDetails = {
-          last4: paymentMethod.bank_account_last_four,
-          accountHolder: paymentMethod.bank_account_holder,
-          accountType: paymentMethod.bank_account_type,
-        };
-      } else if (paymentMethod.type === 'mobile_money') {
-        paymentDetails = {
-          last4: paymentMethod.mobile_number?.slice(-4) || null,
-          accountHolder: null,
-          accountType: paymentMethod.mobile_money_provider,
-        };
-      } else if (paymentMethod.type === 'stripe') {
-        paymentDetails = {
-          last4: paymentMethod.card_last_four,
-          accountHolder: null,
-          accountType: paymentMethod.card_brand,
-        };
-      }
-
-      // Fix #1: itemize the payout per campaign so each creator can see & pay
-      // their own slice, and so per-campaign reservation accounting is correct.
-      const { campaign_withdrawals, unallocated_cents, allocatable_cents } =
-        await PayoutService.allocateAcrossCampaigns(userId, amountCents);
-      if (unallocated_cents > 0) {
-        // H-2: this is a balance/business condition, not a server fault — surface
-        // it as a typed 409 with the true claimable figure so the caller can show
-        // a clean message that matches the dashboard.
-        const err = new Error(
-          `Insufficient claimable balance to cover this payout. You can currently claim $${(
-            allocatable_cents / 100
-          ).toFixed(2)}.`
+      await session.withTransaction(async () => {
+        // Touching the person's record makes two requests sent together take turns,
+        // so the same money can't be asked for twice.
+        await User.updateOne({ _id: userId }, { $set: { updated_at: new Date() } }, { session });
+        const { campaign_withdrawals, unallocated_cents, allocatable_cents } = await PayoutService.allocateAcrossCampaigns(userId, amountCents, session);
+        if (unallocated_cents > 0) {
+          throw Object.assign(new Error(`You have $${(allocatable_cents / 100).toFixed(2)} ready to ask for.`), {
+            code: 'INSUFFICIENT_ALLOCATABLE',
+            allocatable_cents,
+          });
+        }
+        [claim] = await ShareWithdrawal.create(
+          [
+            {
+              withdrawal_id: `WITHDRAWAL-${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`,
+              user_id: userId,
+              amount_requested: amountCents,
+              campaign_withdrawals,
+              payment_method_id: paymentMethod._id,
+              payment_type: paymentMethod.type,
+              payment_details,
+              status: 'pending',
+            },
+          ],
+          { session }
         );
-        err.code = 'INSUFFICIENT_ALLOCATABLE';
-        err.statusCode = 409;
-        err.allocatable_cents = allocatable_cents;
-        throw err;
-      }
-
-      // Create the withdrawal record
-      const withdrawal = await ShareWithdrawal.create({
-        withdrawal_id: withdrawalId,
-        user_id: userId,
-        amount_requested: amountCents,
-        campaign_withdrawals,
-        payment_method_id: paymentMethodId,
-        payment_type: paymentMethod.type,
-        payment_details: paymentDetails,
-        status: 'pending',
       });
-
-      winstonLogger.info('✅ Withdrawal created successfully', {
-        withdrawal_id: withdrawalId,
-        user_id: userId,
-        amount_cents: amountCents,
-        payment_type: paymentMethod.type,
-        payment_details: paymentDetails,
-      });
-
-      // Phase 5: notify each campaign's creator that a sharer is claiming a
-      // payout they must settle directly. One notification per campaign slice.
-      try {
-        const Campaign = require('../models/Campaign');
-        const NotificationDispatcher = require('./NotificationDispatcher');
-        const sliceCampaignIds = campaign_withdrawals.map((cw) => cw.campaign_id);
-        const camps = await Campaign.find({ _id: { $in: sliceCampaignIds } }).select('title creator_id');
-        const campById = {};
-        camps.forEach((c) => { campById[c._id.toString()] = c; });
-
-        await Promise.all(
-          campaign_withdrawals.map((cw) => {
-            const camp = campById[cw.campaign_id?.toString()];
-            if (!camp?.creator_id) return null;
-            return NotificationDispatcher.notify({
-              userId: camp.creator_id,
-              type: 'payout_requested',
-              data: {
-                campaign_id: cw.campaign_id,
-                campaign_title: camp.title,
-                withdrawal_id: withdrawalId,
-                slice_amount_cents: cw.amount_cents,
-              },
-              overrides: {
-                title: '💰 New payout request',
-                message: `A sharer requested a $${((cw.amount_cents || 0) / 100).toFixed(2)} payout for "${camp.title}". Pay them directly and mark it paid.`,
-                action_url: `/sharers-payouts/${cw.campaign_id}`,
-                icon_emoji: '💰',
-                color: 'info',
-              },
-            });
-          })
-        );
-      } catch (notifyErr) {
-        // Notifications must never block a payout request.
-        winstonLogger.error('⚠️ PayoutService: payout-request notification failed (non-fatal)', {
-          error: notifyErr.message,
-          withdrawal_id: withdrawalId,
-        });
-      }
-
-      // Return withdrawal with full payment method details for response
-      return {
-        withdrawal_id: withdrawal.withdrawal_id,
-        user_id: withdrawal.user_id,
-        amount_requested: withdrawal.amount_requested,
-        payment_method: {
-          type: paymentMethod.type,
-          // Include ALL payment method fields that will be needed in responses
-          bank_account_holder: paymentMethod.bank_account_holder,
-          bank_name: paymentMethod.bank_name,
-          bank_account_type: paymentMethod.bank_account_type,
-          bank_account_last_four: paymentMethod.bank_account_last_four,
-          bank_routing_number_last_four: paymentMethod.bank_routing_number_last_four,
-          mobile_number: paymentMethod.mobile_number,
-          mobile_country_code: paymentMethod.mobile_country_code,
-          mobile_money_provider: paymentMethod.mobile_money_provider,
-          card_last_four: paymentMethod.card_last_four,
-          card_brand: paymentMethod.card_brand,
-          stripe_payment_method_id: paymentMethod.stripe_payment_method_id,
-        },
-        status: withdrawal.status,
-        created_at: withdrawal.created_at,
-      };
-    } catch (error) {
-      winstonLogger.error('❌ PayoutService.createPayoutRequest error', {
-        error: error.message,
-        stack: error.stack,
-        data,
-      });
-      throw error;
+    } finally {
+      await session.endSession();
     }
+    // A gift given back at the same moment could leave this asking for too much.
+    await Promise.all(claim.campaign_withdrawals.map((s) => SharerLedger.trimClaims(userId, s.campaign_id)));
+
+    try {
+      const camps = await Campaign.find({ _id: { $in: claim.campaign_withdrawals.map((s) => s.campaign_id) } }).select('title creator_id').lean();
+      await Promise.all(
+        claim.campaign_withdrawals.map((slice) => {
+          const camp = camps.find((c) => String(c._id) === String(slice.campaign_id));
+          if (!camp?.creator_id) return null;
+          return NotificationDispatcher.notify({
+            userId: camp.creator_id,
+            type: 'payout_requested',
+            data: { campaign_id: camp._id, campaign_title: camp.title, withdrawal_id: claim.withdrawal_id, slice_amount_cents: slice.amount_cents },
+            overrides: {
+              title: 'Someone you owe has asked to be paid',
+              message: `A person who shared “${camp.title}” has asked for the $${(slice.amount_cents / 100).toFixed(2)} they earned. Pay them directly, then mark it paid.`,
+              action_url: `/sharers-payouts/${camp._id}`,
+              color: 'info',
+            },
+          });
+        })
+      );
+    } catch (error) {
+      winstonLogger.error('Payout request notice failed', { error: error.message, withdrawal_id: claim.withdrawal_id });
+    }
+    return claim;
   }
 }
 

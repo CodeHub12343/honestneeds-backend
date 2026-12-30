@@ -120,7 +120,7 @@ async function getAllTransactions(req, res) {
     }
 
     // Validate status if provided
-    if (status && !['pending', 'verified', 'failed', 'refunded'].includes(status)) {
+    if (status && !['pending', 'verified', 'failed', 'rejected', 'refunded'].includes(status)) {
       return res.status(400).json({
         error: 'Invalid status',
       });

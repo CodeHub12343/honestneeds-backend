@@ -143,7 +143,7 @@ class AIProviderService {
       if (error instanceof AIProviderError) throw error;
       logGeneration({ feature, model, kind: 'text', success: false, error: error.message });
       winstonLogger.error('AI completion failed', { feature, error: error.message });
-      throw new AIProviderError(error.message);
+      throw new AIProviderError('The AI couldn’t answer that. Please try again.');
     }
   }
 
@@ -229,7 +229,7 @@ class AIProviderService {
       if (error instanceof AIProviderError) throw error;
       logGeneration({ feature, model, kind: 'json', success: false, error: error.message });
       winstonLogger.error('AI JSON completion failed', { feature, error: error.message });
-      throw new AIProviderError(error.message);
+      throw new AIProviderError('The AI couldn’t answer that. Please try again.');
     }
   }
 }

@@ -20,6 +20,7 @@
  */
 
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const { v2: cloudinary } = require('cloudinary');
 
 // Configure the SDK at module load so cloudinary.api.resource() and
@@ -35,7 +36,8 @@ if (!cloudinary.config().api_key) {
 }
 
 const Video = require('../models/Video');
-const User = require('../models/User');
+const Campaign = require('../models/Campaign');
+const AIModerationService = require('./AIModerationService');
 const FeatureFlagService = require('./FeatureFlagService');
 const AuditLogger = require('./AuditLogger');
 const NotificationDispatcher = require('./NotificationDispatcher');
@@ -57,9 +59,50 @@ class VideoError extends Error {
 
 function requireEnv(name) {
   const v = process.env[name];
-  if (!v) throw new VideoError(`${name} is not configured`, 503, 'VIDEO_NOT_CONFIGURED');
+  if (!v) {
+    winstonLogger.error(`VideoService: ${name} is not configured`);
+    throw new VideoError('Video uploads aren’t available right now. Please try again later.', 503, 'VIDEO_NOT_CONFIGURED');
+  }
   return v;
 }
+
+const maxSeconds = () => Number(process.env.VIDEO_MAX_DURATION_S || 600);
+const notFound = () => new VideoError('This video isn’t here any more.', 404, 'VIDEO_NOT_FOUND');
+const autoApproves = async () =>
+  process.env.NODE_ENV !== 'production' ||
+  FeatureFlagService.isEnabled('video_auto_approve_v1').catch(() => false);
+
+/** Copies what Cloudinary knows about the file onto the video. */
+function fillFrom(doc, resource) {
+  const id = doc.cloudinary_public_id;
+  doc.hls_url = cloudinary.url(id, { resource_type: 'video', format: 'm3u8', streaming_profile: 'auto', secure: true });
+  // Phones often send .mov, which some browsers can't play.
+  doc.mp4_url =
+    resource.format === 'mp4' ? resource.secure_url : cloudinary.url(id, { resource_type: 'video', format: 'mp4', secure: true });
+  doc.thumbnail_url = cloudinary.url(id, {
+    resource_type: 'video',
+    format: 'jpg',
+    secure: true,
+    transformation: [{ width: 640, crop: 'fill' }, { start_offset: '0.5' }],
+  });
+  doc.duration_s = Math.round(resource.duration || 0);
+  doc.width = resource.width || 0;
+  doc.height = resource.height || 0;
+  doc.byte_size = resource.bytes || 0;
+}
+
+function publish(doc) {
+  doc.status = 'published';
+  doc.published_at = new Date();
+  doc.moderation.review_status = 'approved';
+  doc.moderation.auto_approved = true;
+  doc.moderation.reviewed_at = new Date();
+}
+
+const destroyFile = (publicId) =>
+  cloudinary.uploader
+    .destroy(publicId, { resource_type: 'video', invalidate: true })
+    .catch((err) => winstonLogger.warn('VideoService: file not deleted', { publicId, message: err?.message }));
 
 class VideoService {
   /**
@@ -122,8 +165,8 @@ class VideoService {
    * Idempotent on (owner_id, cloudinary_public_id).
    */
   static async createFromUpload({ userId, publicId, title, description = '', tags = [], visibility = 'public', campaignId = null, isVeteran = false, req = null }) {
-    if (!publicId) throw new VideoError('publicId required', 400, 'VIDEO_MISSING_PUBLIC_ID');
-    if (!title || typeof title !== 'string') throw new VideoError('title required', 400, 'VIDEO_MISSING_TITLE');
+    if (!publicId) throw new VideoError('Your video didn’t finish uploading. Please try again.', 400, 'VIDEO_MISSING_PUBLIC_ID');
+    if (typeof title !== 'string' || !title.trim()) throw new VideoError('Give your video a title.', 400, 'VIDEO_MISSING_TITLE');
     const safeTitle = String(title).trim().slice(0, MAX_TITLE);
     const safeDescription = String(description || '').slice(0, MAX_DESCRIPTION);
     const safeTags = (Array.isArray(tags) ? tags : []).slice(0, MAX_TAGS).map((t) => String(t).slice(0, 40));
@@ -133,15 +176,51 @@ class VideoService {
     // claiming another user's upload.
     const expectedPrefix = `honestneed/videos/${String(userId)}/`;
     if (!String(publicId).startsWith(expectedPrefix)) {
-      throw new VideoError('public_id does not belong to this user', 403, 'VIDEO_FOREIGN_PUBLIC_ID');
+      throw new VideoError('That video belongs to someone else.', 403, 'VIDEO_FOREIGN_PUBLIC_ID');
     }
 
     const existing = await Video.findOne({ owner_id: userId, cloudinary_public_id: publicId });
     if (existing) return existing;
 
-    const doc = await Video.create({
+    let campaign = null;
+    if (campaignId) {
+      campaign = mongoose.isObjectIdOrHexString(campaignId)
+        ? await Campaign.findOne({ _id: campaignId, creator_id: userId, is_deleted: { $ne: true } }).select('_id').lean()
+        : null;
+      if (!campaign) throw new VideoError('You can only link a video to your own campaign.', 403, 'VIDEO_FOREIGN_CAMPAIGN');
+    }
+
+    const verdict = await AIModerationService.moderateText({
+      content: `${safeTitle}\n${safeDescription}`,
+      targetType: 'other',
+      userId,
+    }).catch(() => null);
+    if (verdict?.decision === 'blocked') {
+      throw new VideoError(
+        'The title or description goes against our community rules. Change the wording and try again.',
+        422,
+        'VIDEO_WORDS_BLOCKED'
+      );
+    }
+
+    let resource = null;
+    try {
+      resource = await cloudinary.api.resource(publicId, { resource_type: 'video' });
+    } catch (err) {
+      if ((err?.error?.http_code || err?.http_code) === 404) {
+        throw new VideoError('Your video didn’t finish uploading. Please try again.', 400, 'VIDEO_FILE_MISSING');
+      }
+      // The webhook or the review page fills these in later.
+      winstonLogger.warn('VideoService: file details not available yet', { publicId, message: err?.message || err?.error?.message });
+    }
+    if (resource && resource.duration > maxSeconds() + 1) {
+      await destroyFile(publicId);
+      throw new VideoError(`Keep your video under ${Math.round(maxSeconds() / 60)} minutes.`, 400, 'VIDEO_TOO_LONG');
+    }
+
+    const doc = new Video({
       owner_id: userId,
-      campaign_id: campaignId || null,
+      campaign_id: campaign?._id || null,
       title: safeTitle,
       description: safeDescription,
       tags: safeTags,
@@ -150,6 +229,12 @@ class VideoService {
       is_veteran_content: !!isVeteran,
       status: 'uploading',
     });
+    if (resource) {
+      fillFrom(doc, resource);
+      doc.status = 'processing';
+      if (verdict?.decision !== 'flagged' && (await autoApproves())) publish(doc);
+    }
+    await doc.save();
 
     await AuditLogger.record({
       req,
@@ -160,76 +245,27 @@ class VideoService {
       metadata: { public_id: publicId },
     });
 
-    // Normal flow: Cloudinary posts the processed metadata to our webhook, we
-    // flip to `processing` → `published`. In localhost dev there is no public
-    // webhook URL so videos would be stuck at `uploading` forever. Pull the
-    // resource metadata directly and auto-publish when either the feature flag
-    // is on OR we're running in development, so the feed can be exercised
-    // without ngrok.
-    try {
-      const shouldAutoAdvance =
-        process.env.NODE_ENV !== 'production' ||
-        (await FeatureFlagService.isEnabled('video_auto_approve_v1').catch(() => false));
-
-      if (shouldAutoAdvance) {
-        const resource = await cloudinary.api.resource(publicId, {
-          resource_type: 'video',
-          image_metadata: false,
-        });
-        const hls = cloudinary.url(publicId, {
-          resource_type: 'video',
-          format: 'm3u8',
-          streaming_profile: 'auto',
-          secure: true,
-        });
-        const thumb = cloudinary.url(publicId, {
-          resource_type: 'video',
-          format: 'jpg',
-          secure: true,
-          transformation: [{ width: 640, crop: 'fill' }, { start_offset: '0.5' }],
-        });
-
-        doc.hls_url = hls;
-        doc.mp4_url = resource.secure_url || null;
-        doc.thumbnail_url = thumb;
-        doc.duration_s = Math.round(resource.duration || 0);
-        doc.width = resource.width || 0;
-        doc.height = resource.height || 0;
-        doc.byte_size = resource.bytes || 0;
-        doc.status = 'published';
-        doc.published_at = new Date();
-        doc.moderation.review_status = 'approved';
-        doc.moderation.auto_approved = true;
-        doc.moderation.reviewed_at = new Date();
-        await doc.save();
-      }
-    } catch (err) {
-      // Non-fatal — the row still exists; a webhook or admin action can finish
-      // publishing it. Log for the operator.
-      winstonLogger.warn('VideoService: auto-advance failed, video left in uploading state', {
-        public_id: publicId,
-        message: err && err.message,
-      });
-    }
-
     return doc;
   }
 
   /**
    * Public feed query. Cursor-based so new writes don't disturb page results.
    */
-  static async listFeed({ cursor = null, limit = 20, isVeteran = null, tag = null, campaignId = null } = {}) {
+  static async listFeed({ cursor = null, limit = 20, isVeteran = null, tag = null, campaignId = null, viewerId = null } = {}) {
     const safeLimit = Math.min(Math.max(1, limit), 50);
-    const filter = Video.publicQuery();
+    const filter = Video.publicQuery(viewerId ? {} : { visibility: 'public' });
     if (isVeteran === true) filter.is_veteran_content = true;
     if (isVeteran === false) filter.is_veteran_content = false;
-    if (tag) filter.tags = tag;
-    if (campaignId) filter.campaign_id = campaignId;
+    if (tag) filter.tags = String(tag);
+    if (campaignId) {
+      if (!mongoose.isObjectIdOrHexString(campaignId)) return { items: [], next_cursor: null, limit: safeLimit };
+      filter.campaign_id = campaignId;
+    }
 
     if (cursor) {
       const [tsMs, idStr] = String(cursor).split('_');
       const ts = Number(tsMs);
-      if (ts > 0) {
+      if (ts > 0 && ts < 8.64e15 && mongoose.isObjectIdOrHexString(idStr)) {
         filter.$or = [
           { created_at: { $lt: new Date(ts) } },
           { created_at: new Date(ts), _id: { $lt: idStr } },
@@ -259,15 +295,68 @@ class VideoService {
   }
 
   /**
-   * Public detail. 404 if removed or rejected (admin sees via admin routes).
+   * One video. Until it's published only its owner and staff can open it, and
+   * the owner is told why if it was turned down.
    */
-  static async getPublic(id) {
+  static async getFor(id, viewer = null) {
+    if (!mongoose.isObjectIdOrHexString(id)) throw notFound();
     const doc = await Video.findById(id).populate('owner_id', 'display_name username avatar_url verified');
-    if (!doc) throw new VideoError('Video not found', 404, 'VIDEO_NOT_FOUND');
-    if (doc.status === 'removed' || doc.status === 'rejected') {
-      throw new VideoError('Video not found', 404, 'VIDEO_NOT_FOUND');
+    if (!doc || doc.status === 'removed') throw notFound();
+    const owner = !!viewer && String(doc.owner_id?._id) === String(viewer.userId);
+    const staff = !!viewer?.roles?.includes('admin');
+    if (!owner && !staff) {
+      if (doc.status !== 'published') throw notFound();
+      if (doc.visibility === 'community' && !viewer) {
+        throw new VideoError('Log in to watch this video.', 401, 'VIDEO_MEMBERS_ONLY');
+      }
     }
-    return doc;
+    const out = doc.toJSON();
+    if ((owner || staff) && doc.status === 'rejected') out.rejection_reason = doc.moderation?.rejection_reason || null;
+    return out;
+  }
+
+  /** Everything a member has uploaded, including what's still being checked. */
+  static async listMine(userId) {
+    const rows = await Video.find({ owner_id: userId, status: { $ne: 'removed' } }).sort({ created_at: -1 }).limit(100);
+    return rows.map((v) => v.toJSON());
+  }
+
+  /** Takes a video down. Owners delete the file too; staff keep it as a record. */
+  static async remove({ id, actorId, isAdmin = false, reason = null, req = null }) {
+    if (!mongoose.isObjectIdOrHexString(id)) throw notFound();
+    const doc = await Video.findOneAndUpdate(
+      { _id: id, status: { $ne: 'removed' }, ...(isAdmin ? {} : { owner_id: actorId }) },
+      { $set: { status: 'removed', removed_at: new Date() } },
+      { new: true }
+    );
+    if (!doc) throw notFound();
+    if (!isAdmin) await destroyFile(doc.cloudinary_public_id);
+    else if (String(doc.owner_id) !== String(actorId)) {
+      NotificationDispatcher.notify({
+        userId: doc.owner_id,
+        type: 'video_rejected',
+        data: { video_id: String(doc._id), video_title: doc.title, reason },
+        overrides: { title: 'We took down your video', message: `“${doc.title}” was taken down.${reason ? ` The reason: ${reason}` : ''}`, action_url: '/support/new' },
+      });
+    }
+    await AuditLogger.record({
+      req,
+      actor: { _id: actorId },
+      action: isAdmin ? 'video.admin_removed' : 'video.owner_removed',
+      entityType: 'Video',
+      entityId: doc._id,
+      metadata: { reason },
+    });
+  }
+
+  /** Adds one view or share. A maker watching their own video doesn't count. */
+  static async count(id, field, viewerId = null) {
+    if (!mongoose.isObjectIdOrHexString(id)) return;
+    await Video.updateOne(
+      { _id: id, status: 'published', ...(viewerId ? { owner_id: { $ne: viewerId } } : {}) },
+      { $inc: { [field]: 1 } },
+      { timestamps: false }
+    );
   }
 
   /**
@@ -298,35 +387,34 @@ class VideoService {
     if (type === 'upload' || type === 'eager') {
       // Successful transcode. Prefer eager (HLS variants ready).
       doc.hls_url = payload.eager?.find?.((e) => e.format === 'm3u8')?.secure_url || doc.hls_url;
-      doc.mp4_url = payload.secure_url || doc.mp4_url;
+      if (payload.secure_url && (payload.format === 'mp4' || !doc.mp4_url)) doc.mp4_url = payload.secure_url;
       doc.thumbnail_url = payload.thumbnail_url || doc.thumbnail_url || null;
       doc.duration_s = Number(payload.duration || doc.duration_s || 0);
       doc.width = Number(payload.width || doc.width || 0);
       doc.height = Number(payload.height || doc.height || 0);
       doc.byte_size = Number(payload.bytes || doc.byte_size || 0);
 
+      // Already live or approved: only the file details needed updating.
+      if (doc.status === 'published') {
+        await doc.save();
+        return { applied: true, status: doc.status };
+      }
       if (doc.status === 'uploading') doc.status = 'processing';
 
       // Defense-in-depth: even if the preset was misconfigured, reject here.
-      const maxDur = Number(process.env.VIDEO_MAX_DURATION_S || 600);
-      if (doc.duration_s > maxDur) {
+      const maxDur = maxSeconds();
+      if (doc.duration_s > maxDur + 1) {
         doc.status = 'rejected';
         doc.rejected_at = new Date();
         doc.moderation.review_status = 'rejected';
-        doc.moderation.rejection_reason = `Exceeds maximum duration (${maxDur}s)`;
+        doc.moderation.rejection_reason = `It’s longer than ${Math.round(maxDur / 60)} minutes`;
         await doc.save();
         return { applied: true, status: 'rejected', reason: 'duration_exceeded' };
       }
 
       // Auto-approve path (feature-flag gated). Default OFF — manual queue wins.
       const autoApprove = await FeatureFlagService.isEnabled('video_auto_approve_v1').catch(() => false);
-      if (autoApprove) {
-        doc.status = 'published';
-        doc.published_at = new Date();
-        doc.moderation.review_status = 'approved';
-        doc.moderation.auto_approved = true;
-        doc.moderation.reviewed_at = new Date();
-      }
+      if (autoApprove) publish(doc);
       await doc.save();
       return { applied: true, status: doc.status };
     }
@@ -361,6 +449,20 @@ class VideoService {
         .populate('owner_id', 'display_name email'),
       Video.countDocuments(filter),
     ]);
+    // Finish any upload whose file details never reached us, so staff can watch it.
+    await Promise.all(
+      items
+        .filter((v) => !v.mp4_url)
+        .map(async (v) => {
+          try {
+            fillFrom(v, await cloudinary.api.resource(v.cloudinary_public_id, { resource_type: 'video' }));
+            v.status = 'processing';
+            await v.save();
+          } catch (err) {
+            winstonLogger.warn('VideoService: could not finish an upload', { id: String(v._id), message: err?.message || err?.error?.message });
+          }
+        })
+    );
     return { items: items.map((v) => v.toAdminJSON()), total, page, limit: safeLimit };
   }
 
@@ -371,11 +473,13 @@ class VideoService {
    */
   static async moderate({ videoId, adminId, decision, reason = null, req = null }) {
     if (!['approve', 'reject'].includes(decision)) {
-      throw new VideoError('decision must be approve|reject', 400, 'VIDEO_MOD_BAD_DECISION');
+      throw new VideoError('Choose whether to approve it or turn it down.', 400, 'VIDEO_MOD_BAD_DECISION');
     }
+    if (!mongoose.isObjectIdOrHexString(videoId)) throw notFound();
     const now = new Date();
     const guard = {
       _id: videoId,
+      ...(decision === 'approve' ? { mp4_url: { $ne: null } } : {}),
       'moderation.review_status': { $in: ['pending', 'flagged'] },
       status: { $in: ['processing', 'uploading'] },
     };
@@ -406,7 +510,7 @@ class VideoService {
     const updated = await Video.findOneAndUpdate(guard, update, { new: true });
     if (!updated) {
       throw new VideoError(
-        'Video is not in a moderatable state',
+        'This video has already been checked, or its file isn’t ready yet.',
         409,
         'VIDEO_NOT_MODERATABLE'
       );
@@ -428,7 +532,7 @@ class VideoService {
         type: decision === 'approve' ? 'video_published' : 'video_rejected',
         data: {
           video_id: String(updated._id),
-          title: updated.title,
+          video_title: updated.title,
           reason: reason || null,
         },
       });

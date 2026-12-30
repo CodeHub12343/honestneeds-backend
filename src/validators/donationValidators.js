@@ -17,12 +17,12 @@ const z = require('zod');
 const createDonationSchema = z.object({
   amount: z
     .number()
-    .min(0.01, 'Donation amount must be at least $0.01')
-    .max(9999999, 'Donation amount cannot exceed $9,999,999')
+    .min(1, 'The smallest gift is $1.')
+    .max(10000, 'The largest single gift is $10,000.')
     .describe('Amount in dollars'),
   
   paymentMethod: z
-    .enum(['paypal', 'venmo', 'cashapp', 'bank_transfer', 'crypto', 'check', 'other'])
+    .enum(['paypal', 'stripe', 'venmo', 'cashapp', 'bank_transfer', 'crypto', 'check', 'money_order', 'other'])
     .describe('Payment method used for donation'),
   
   proofUrl: z
@@ -65,14 +65,12 @@ const createDonationSchema = z.object({
  * Schema for listing donations with filtering
  */
 const listDonationsQuerySchema = z.object({
-  page: z
-    .number()
+  page: z.coerce.number()
     .min(1, 'Page must be at least 1')
     .optional()
     .default(1),
   
-  limit: z
-    .number()
+  limit: z.coerce.number()
     .min(1, 'Limit must be at least 1')
     .max(100, 'Limit cannot exceed 100')
     .optional()
@@ -89,7 +87,7 @@ const listDonationsQuerySchema = z.object({
     .describe('Filter by donation status'),
   
   paymentMethod: z
-    .enum(['paypal', 'venmo', 'cashapp', 'bank_transfer', 'crypto', 'check', 'other'])
+    .enum(['paypal', 'stripe', 'venmo', 'cashapp', 'bank_transfer', 'crypto', 'check', 'money_order', 'other'])
     .optional()
     .describe('Filter by payment method'),
   
@@ -105,14 +103,12 @@ const listDonationsQuerySchema = z.object({
     .optional()
     .describe('Filter donations before this date'),
   
-  minAmount: z
-    .number()
+  minAmount: z.coerce.number()
     .min(0, 'Minimum amount must be positive')
     .optional()
     .describe('Filter donations greater than or equal to this amount (in dollars)'),
   
-  maxAmount: z
-    .number()
+  maxAmount: z.coerce.number()
     .min(0, 'Maximum amount must be positive')
     .optional()
     .describe('Filter donations less than or equal to this amount (in dollars)'),
@@ -324,7 +320,7 @@ function validateCreateDonation(data) {
     return {
       success: false,
       data: null,
-      errors: error.errors.map(e => ({
+      errors: (error.issues || error.errors || []).map(e => ({
         field: e.path.join('.'),
         message: e.message
       }))
@@ -349,7 +345,7 @@ function validateListDonationsQuery(query) {
     return {
       success: false,
       data: null,
-      errors: error.errors.map(e => ({
+      errors: (error.issues || error.errors || []).map(e => ({
         field: e.path.join('.'),
         message: e.message
       }))
@@ -374,7 +370,7 @@ function validateRefundDonation(data) {
     return {
       success: false,
       data: null,
-      errors: error.errors.map(e => ({
+      errors: (error.issues || error.errors || []).map(e => ({
         field: e.path.join('.'),
         message: e.message
       }))
@@ -399,7 +395,7 @@ function validateExportDonations(query) {
     return {
       success: false,
       data: null,
-      errors: error.errors.map(e => ({
+      errors: (error.issues || error.errors || []).map(e => ({
         field: e.path.join('.'),
         message: e.message
       }))
@@ -424,7 +420,7 @@ function validateDonationReceipt(data) {
     return {
       success: false,
       data: null,
-      errors: error.errors.map(e => ({
+      errors: (error.issues || error.errors || []).map(e => ({
         field: e.path.join('.'),
         message: e.message
       }))
@@ -449,7 +445,7 @@ function validateDonationStats(query) {
     return {
       success: false,
       data: null,
-      errors: error.errors.map(e => ({
+      errors: (error.issues || error.errors || []).map(e => ({
         field: e.path.join('.'),
         message: e.message
       }))
@@ -474,7 +470,7 @@ function validateMonthlyBreakdown(query) {
     return {
       success: false,
       data: null,
-      errors: error.errors.map(e => ({
+      errors: (error.issues || error.errors || []).map(e => ({
         field: e.path.join('.'),
         message: e.message
       }))

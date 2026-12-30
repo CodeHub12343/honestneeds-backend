@@ -36,7 +36,6 @@ const VolunteerProfileSchema = new mongoose.Schema(
     joined_date: {
       type: Date,
       default: Date.now,
-      index: true,
     },
     volunteering_type: {
       type: String,
@@ -116,7 +115,7 @@ const VolunteerProfileSchema = new mongoose.Schema(
         index: true,
       },
       expected_rate: { type: Number, min: 0, default: null },
-      rate_currency: { type: String, default: 'NGN' },
+      rate_currency: { type: String, default: 'USD' },
       rate_period: {
         type: String,
         enum: ['hour', 'day', 'project', 'month'],
@@ -170,7 +169,6 @@ const VolunteerProfileSchema = new mongoose.Schema(
     total_hours: {
       type: Number,
       default: 0,
-      index: true,
     },
     total_assignments: {
       type: Number,

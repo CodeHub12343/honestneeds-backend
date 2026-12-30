@@ -54,7 +54,8 @@ class PromoWalletController {
   static async credit(req, res) {
     const body = req.body || {};
     const { amount_cents, reason, idempotency_key } = body;
-    const entry_type = body.entry_type || 'credit';
+    // Only adding is offered here. Spending and putting back happen by themselves.
+    const entry_type = 'credit';
 
     if (!idempotency_key || typeof idempotency_key !== 'string' || idempotency_key.length < 8) {
       return res.status(400).json({
@@ -65,11 +66,15 @@ class PromoWalletController {
         },
       });
     }
-    if (!Number.isInteger(amount_cents) || amount_cents <= 0) {
+    if (!Number.isInteger(amount_cents) || amount_cents <= 0 || amount_cents > 10_000_000) {
       return res.status(400).json({
         success: false,
-        error: { code: 'INVALID_AMOUNT', message: 'amount_cents must be a positive integer' },
+        error: { code: 'INVALID_AMOUNT', message: 'Enter an amount above $0 and up to $100,000' },
       });
+    }
+
+    if (String(reason || '').trim().length < 5) {
+      return res.status(400).json({ success: false, error: { code: 'REASON_REQUIRED', message: 'Say where the money came from' } });
     }
 
     try {
@@ -81,7 +86,6 @@ class PromoWalletController {
         entry_type,
         metadata: {
           source: 'admin_api',
-          user_agent: req.headers?.['user-agent'] || null,
         },
       });
 
@@ -91,7 +95,7 @@ class PromoWalletController {
           action: 'promo_wallet.credit',
           entityType: 'PromoWallet',
           entityId: null,
-          description: `Promo wallet ${entry_type} ${amount_cents}¢ — ${reason}`,
+          description: `Added $${(amount_cents / 100).toFixed(2)} to the sponsorship pool: ${String(reason).trim()}`,
           after: {
             amount_cents,
             entry_type,

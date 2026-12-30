@@ -31,7 +31,7 @@ const router = require('express').Router();
 const volunteerController = require('../controllers/VolunteerController');
 const volunteerOfferController = require('../controllers/VolunteerOfferController');
 const programController = require('../controllers/VolunteerProgramController');
-const { authMiddleware } = require('../middleware/authMiddleware');
+const { authMiddleware, optionalAuthMiddleware } = require('../middleware/authMiddleware');
 
 /**
  * ===========================
@@ -149,7 +149,7 @@ router.post('/offers', authMiddleware, volunteerOfferController.createOffer);
  *   }
  * }
  */
-router.get('/offers/:offerId', volunteerOfferController.getOfferDetail);
+router.get('/offers/:offerId', authMiddleware, volunteerOfferController.getOfferDetail);
 
 /**
  * @route   PATCH /offers/:offerId/accept
@@ -326,7 +326,7 @@ router.patch('/references/:letterId/visibility', authMiddleware, programControll
  *   }
  * }
  */
-router.get('/:id', volunteerController.getVolunteerDetail);
+router.get('/:id', optionalAuthMiddleware, volunteerController.getVolunteerDetail);
 
 /**
  * @route   PATCH /:id

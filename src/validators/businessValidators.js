@@ -15,131 +15,110 @@ function isNonEmptyString(v) {
   return typeof v === 'string' && v.trim().length > 0;
 }
 
-/** BU-01: create business profile (business_name required). */
-function validateBusinessProfileCreate(body = {}) {
-  if (!isNonEmptyString(body.business_name)) {
-    return { valid: false, error: 'business_name is required' };
-  }
-  if (body.business_name.trim().length < 2 || body.business_name.length > 120) {
-    return { valid: false, error: 'business_name must be 2-120 characters' };
-  }
-  if (body.industry && !BUSINESS_INDUSTRIES.includes(body.industry)) {
-    return { valid: false, error: `industry must be one of: ${BUSINESS_INDUSTRIES.join(', ')}` };
-  }
-  return { valid: true };
+const no = (error) => ({ valid: false, error });
+const OK = { valid: true };
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const whole = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
+/** Undefined and null both mean "left out". */
+const sent = (v) => v !== undefined && v !== null;
+const letters = (v, min, max) => typeof v === 'string' && v.trim().length >= min && v.trim().length <= max;
+
+const MOST_PLACES = 500;
+const MOST_WINNERS = 100;
+const MOST_SKILLS = 15;
+
+/** Lengths and addresses are checked where the profile is tidied. */
+function validateBusinessProfileUpdate(body = {}) {
+  if (body.business_name !== undefined && !letters(body.business_name, 2, 120)) return no('Enter a business name of 2 to 120 letters');
+  if (sent(body.industry) && !BUSINESS_INDUSTRIES.includes(body.industry)) return no('Choose a kind of business from the list');
+  return OK;
 }
 
-/** BU-01: update business profile (all fields optional). */
-function validateBusinessProfileUpdate(body = {}) {
-  if (body.business_name !== undefined) {
-    if (!isNonEmptyString(body.business_name) || body.business_name.length > 120) {
-      return { valid: false, error: 'business_name must be 2-120 characters' };
-    }
-  }
-  if (body.industry !== undefined && !BUSINESS_INDUSTRIES.includes(body.industry)) {
-    return { valid: false, error: `industry must be one of: ${BUSINESS_INDUSTRIES.join(', ')}` };
-  }
-  if (body.description !== undefined && String(body.description).length > 5000) {
-    return { valid: false, error: 'description must not exceed 5000 characters' };
-  }
-  return { valid: true };
+/** BU-01: create business profile (only the name is needed). */
+function validateBusinessProfileCreate(body = {}) {
+  if (!letters(body.business_name, 2, 120)) return no('Enter a business name of 2 to 120 letters');
+  return validateBusinessProfileUpdate(body);
 }
 
 /** BU-05: business verification submission. */
 function validateBusinessVerification(body = {}) {
-  if (!isNonEmptyString(body.legal_business_name)) {
-    return { valid: false, error: 'legal_business_name is required' };
+  if (!letters(body.legal_business_name, 2, 200)) return no('Enter the business’s legal name');
+  for (const key of ['registration_number', 'tax_id']) {
+    if (sent(body[key]) && !letters(body[key], 0, 60)) return no('Check your registration and tax numbers');
   }
-  if (!Array.isArray(body.documents) || body.documents.length === 0) {
-    return { valid: false, error: 'At least one document is required' };
+  if (!Array.isArray(body.documents) || !body.documents.length) return no('Add at least one paper');
+  if (body.documents.length > 10) return no('Send up to 10 papers at once');
+  if (!body.documents.every((d) => d && BUSINESS_DOCUMENT_TYPES.includes(d.document_type) && isNonEmptyString(d.public_id))) {
+    return no('Add your papers again. Something went wrong with the upload');
   }
-  for (const doc of body.documents) {
-    if (!doc || !BUSINESS_DOCUMENT_TYPES.includes(doc.document_type)) {
-      return { valid: false, error: `Each document needs a valid document_type: ${BUSINESS_DOCUMENT_TYPES.join(', ')}` };
-    }
-    if (!isNonEmptyString(doc.url)) {
-      return { valid: false, error: 'Each document needs a url' };
-    }
-  }
-  return { valid: true };
+  return OK;
 }
 
-/** Staff review payload (shared shape with profile reviews). */
+/** Staff review payload. */
 function validateReview(body = {}) {
-  if (!REVIEW_DECISIONS.includes(body.decision)) {
-    return { valid: false, error: `decision must be one of: ${REVIEW_DECISIONS.join(', ')}` };
-  }
-  if (body.decision === 'reject' && !isNonEmptyString(body.rejection_reason)) {
-    return { valid: false, error: 'rejection_reason is required when rejecting' };
-  }
-  return { valid: true };
+  if (!REVIEW_DECISIONS.includes(body.decision)) return no('Choose what to do with these papers');
+  if (body.decision === 'reject' && !letters(body.rejection_reason, 1, 1000)) return no('Say why, in up to 1,000 letters. They’ll see it');
+  if (body.decision === 'needs_more_info' && !letters(body.notes, 1, 1000)) return no('Say what you need, in up to 1,000 letters');
+  return OK;
 }
 
-/** BU-06: create volunteer opportunity. */
+/** BU-06: only what was sent is checked, so this also covers edits. */
+function validateOpportunityUpdate(body = {}) {
+  if (body.title !== undefined && !letters(body.title, 5, 200)) return no('Give the job a name of 5 to 200 letters');
+  if (body.description !== undefined && !letters(body.description, 20, 5000)) return no('Say what people will do, in 20 to 5,000 letters');
+  if (body.category !== undefined && !OPPORTUNITY_CATEGORIES.includes(body.category)) return no('Choose a kind of work from the list');
+  if (sent(body.slots_available) && !whole(body.slots_available, 1, MOST_PLACES)) return no(`Ask for 1 to ${MOST_PLACES} people`);
+  if (sent(body.skills_required) && !(Array.isArray(body.skills_required) && body.skills_required.length <= MOST_SKILLS && body.skills_required.every((x) => letters(x, 1, 60)))) {
+    return no(`List up to ${MOST_SKILLS} skills, with 60 letters or fewer in each`);
+  }
+  for (const key of ['start_date', 'end_date']) {
+    if (sent(body[key]) && Number.isNaN(Date.parse(body[key]))) return no('Check the dates');
+  }
+  const time = body.time_commitment || {};
+  if (sent(time.hours_per_week) && !(time.hours_per_week >= 0 && time.hours_per_week <= 80)) return no('Enter up to 80 hours a week');
+  if (sent(time.duration_weeks) && !(time.duration_weeks >= 0 && time.duration_weeks <= 104)) return no('Enter up to 104 weeks');
+  if (sent(time.schedule_notes) && !letters(time.schedule_notes, 0, 500)) return no('Keep the days and times under 500 letters');
+  const places = Object.values(body.location || {});
+  if (places.some((x) => sent(x) && !letters(x, 0, 200))) return no('Check the address');
+  return OK;
+}
+
 function validateOpportunityCreate(body = {}) {
-  if (!isNonEmptyString(body.title) || body.title.trim().length < 5 || body.title.length > 200) {
-    return { valid: false, error: 'title must be 5-200 characters' };
-  }
-  if (!isNonEmptyString(body.description) || body.description.trim().length < 20) {
-    return { valid: false, error: 'description must be at least 20 characters' };
-  }
-  if (!OPPORTUNITY_CATEGORIES.includes(body.category)) {
-    return { valid: false, error: `category must be one of: ${OPPORTUNITY_CATEGORIES.join(', ')}` };
-  }
-  if (body.slots_available !== undefined && (!Number.isInteger(body.slots_available) || body.slots_available < 1)) {
-    return { valid: false, error: 'slots_available must be a positive integer' };
-  }
-  return { valid: true };
+  return validateOpportunityUpdate({ ...body, title: body.title ?? '', description: body.description ?? '', category: body.category ?? '' });
 }
 
 /** BU-06: volunteer applies to an opportunity. */
 function validateApplication(body = {}) {
-  if (body.message !== undefined && String(body.message).length > 2000) {
-    return { valid: false, error: 'message must not exceed 2000 characters' };
+  if (sent(body.message) && !letters(body.message, 0, 2000)) return no('Keep your message under 2,000 letters');
+  if (body.contact_email && !(letters(body.contact_email, 3, 254) && EMAIL.test(body.contact_email.trim()))) return no('That doesn’t look like an email address');
+  if (sent(body.contact_phone) && !letters(body.contact_phone, 0, 40)) return no('Check your phone number');
+  if (sent(body.relevant_skills) && !(Array.isArray(body.relevant_skills) && body.relevant_skills.length <= 20 && body.relevant_skills.every((x) => letters(x, 1, 60)))) {
+    return no('List up to 20 skills, with 60 letters or fewer in each');
   }
-  if (body.contact_email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.contact_email)) {
-    return { valid: false, error: 'contact_email is invalid' };
-  }
-  if (body.application_answers !== undefined) {
-    if (!Array.isArray(body.application_answers)) {
-      return { valid: false, error: 'application_answers must be an array' };
-    }
-    if (body.application_answers.length > 40) {
-      return { valid: false, error: 'application_answers cannot exceed 40 items' };
-    }
-    for (const a of body.application_answers) {
-      if (!a || !isNonEmptyString(a.key)) {
-        return { valid: false, error: 'each application answer needs a key' };
-      }
-    }
-  }
-  return { valid: true };
+  const answers = body.application_answers;
+  if (sent(answers) && !(Array.isArray(answers) && answers.length <= 40 && answers.every((x) => x && isNonEmptyString(x.key)))) return no('Some of your answers didn’t come through. Try again');
+  return OK;
 }
 
-/** BU-07: create a giveaway. */
+/** BU-07: only what was sent is checked, so this also covers edits. */
+function validateGiveawayUpdate(body = {}) {
+  if (body.title !== undefined && !letters(body.title, 5, 200)) return no('Give the prize a name of 5 to 200 letters');
+  if (body.description !== undefined && !letters(body.description, 1, 3000)) return no('Say what the prize is, in up to 3,000 letters');
+  if (body.giveaway_type !== undefined && !GIVEAWAY_TYPES.includes(body.giveaway_type)) return no('Choose a kind of prize from the list');
+  if (sent(body.entry_requirement) && !['none', 'donor', 'verified_user'].includes(body.entry_requirement)) return no('Choose who can enter');
+  if (sent(body.winners_count) && !whole(body.winners_count, 1, MOST_WINNERS)) return no(`Choose 1 to ${MOST_WINNERS} winners`);
+  if (sent(body.estimated_value_cents) && !whole(body.estimated_value_cents, 0, 100000000)) return no('Enter what the prize is worth, up to $1,000,000');
+  if (body.ends_at !== undefined) {
+    const end = Date.parse(body.ends_at);
+    if (Number.isNaN(end)) return no('Choose when it ends');
+    if (end <= Date.now()) return no('Choose an end time that hasn’t passed');
+    if (end > Date.now() + 366 * 24 * 60 * 60 * 1000) return no('Choose an end within the next year');
+  }
+  return OK;
+}
+
 function validateGiveawayCreate(body = {}) {
-  if (!isNonEmptyString(body.title) || body.title.trim().length < 5 || body.title.length > 200) {
-    return { valid: false, error: 'title must be 5-200 characters' };
-  }
-  if (!isNonEmptyString(body.description)) {
-    return { valid: false, error: 'description is required' };
-  }
-  if (!GIVEAWAY_TYPES.includes(body.giveaway_type)) {
-    return { valid: false, error: `giveaway_type must be one of: ${GIVEAWAY_TYPES.join(', ')}` };
-  }
-  if (!body.ends_at || Number.isNaN(Date.parse(body.ends_at))) {
-    return { valid: false, error: 'ends_at must be a valid date' };
-  }
-  if (new Date(body.ends_at) <= new Date()) {
-    return { valid: false, error: 'ends_at must be in the future' };
-  }
-  if (body.winners_count !== undefined && (!Number.isInteger(body.winners_count) || body.winners_count < 1)) {
-    return { valid: false, error: 'winners_count must be a positive integer' };
-  }
-  if (body.estimated_value_cents !== undefined && (typeof body.estimated_value_cents !== 'number' || body.estimated_value_cents < 0)) {
-    return { valid: false, error: 'estimated_value_cents must be a non-negative number' };
-  }
-  return { valid: true };
+  return validateGiveawayUpdate({ ...body, title: body.title ?? '', description: body.description ?? '', giveaway_type: body.giveaway_type ?? '', ends_at: body.ends_at ?? '' });
 }
 
 module.exports = {
@@ -149,6 +128,8 @@ module.exports = {
   validateBusinessVerification,
   validateReview,
   validateOpportunityCreate,
+  validateOpportunityUpdate,
   validateApplication,
   validateGiveawayCreate,
+  validateGiveawayUpdate,
 };

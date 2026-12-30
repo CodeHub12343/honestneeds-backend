@@ -1,3 +1,4 @@
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 /**
@@ -50,7 +51,6 @@ const QRCodeSchema = new mongoose.Schema(
     total_scans: {
       type: Number,
       default: 0,
-      index: true,
     },
     scans: [
       {
@@ -65,7 +65,7 @@ const QRCodeSchema = new mongoose.Schema(
         },
         device: String, // iOS, Android, Windows, Mac, etc.
         location: String, // Geographic location from IP
-        ip: String, // IP address (should be hashed in production)
+        ip: { type: String, set: hideAddress },
         user_agent: String,
         referrer: String,
         _id: false,
@@ -74,7 +74,6 @@ const QRCodeSchema = new mongoose.Schema(
     total_conversions: {
       type: Number,
       default: 0,
-      index: true,
     },
     conversions: [
       {
@@ -252,7 +251,7 @@ QRCodeSchema.statics.getAnalyticsAggregation = function (campaignId) {
     {
       $match: {
         campaign_id: mongoose.Types.ObjectId.isValid(campaignId)
-          ? mongoose.Types.ObjectId(campaignId)
+          ? new mongoose.Types.ObjectId(campaignId)
           : null,
         status: 'active',
       },

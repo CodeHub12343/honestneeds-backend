@@ -1,6 +1,8 @@
 const express = require('express');
 const { handleHealthCheck, handleMetrics } = require('../controllers/healthController');
 
+const { staff, PERMISSIONS } = require('../middleware/staff');
+
 const router = express.Router();
 
 /**
@@ -11,8 +13,8 @@ router.get('/', handleHealthCheck);
 
 /**
  * GET /metrics
- * Detailed metrics endpoint - for monitoring dashboards
+ * Speeds, errors and memory: for staff
  */
-router.get('/metrics', handleMetrics);
+router.get('/metrics', staff(PERMISSIONS.ANALYTICS_VIEW), handleMetrics);
 
 module.exports = router;

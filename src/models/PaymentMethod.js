@@ -9,6 +9,7 @@
  */
 
 const mongoose = require('mongoose');
+const dropOldIndex = require('../utils/dropOldIndex');
 
 const paymentMethodSchema = new mongoose.Schema(
   {
@@ -32,7 +33,6 @@ const paymentMethodSchema = new mongoose.Schema(
     stripe_payment_method_id: {
       type: String,
       default: null,
-      sparse: true,
     },
     stripe_customer_id: {
       type: String,
@@ -204,8 +204,12 @@ paymentMethodSchema.index({ user_id: 1, status: 1 });
 paymentMethodSchema.index({ user_id: 1, is_primary: 1 });
 paymentMethodSchema.index({ stripe_customer_id: 1 }, { sparse: true });
 paymentMethodSchema.index({ user_id: 1, created_at: -1 });
-// Compound unique index: each user can have only one Stripe payment method
-paymentMethodSchema.index({ user_id: 1, stripe_payment_method_id: 1 }, { sparse: true, unique: true });
+// The same Stripe card can't be saved twice. Bank and mobile accounts have no
+// Stripe id, so they must be left out or a member could only ever save one.
+paymentMethodSchema.index(
+  { user_id: 1, stripe_payment_method_id: 1 },
+  { name: 'one_stripe_card_per_user', unique: true, partialFilterExpression: { stripe_payment_method_id: { $type: 'string' } } }
+);
 
 /**
  * Virtual: display_name
@@ -330,7 +334,7 @@ paymentMethodSchema.statics.findPrimaryByUser = function findPrimaryByUser(userI
   return this.findOne({
     user_id: userId,
     is_primary: true,
-    status: 'active',
+    status: { $in: ['active', 'pending_verification'] },
     deleted_at: null,
   });
 };
@@ -388,13 +392,7 @@ paymentMethodSchema.pre('save', async function preSave(next) {
 
 const PaymentMethod = mongoose.model('PaymentMethod', paymentMethodSchema);
 
-// Drop old unique index on stripe_payment_method_id (if it exists) to prevent duplicate key errors
-// We use a compound index {user_id: 1, stripe_payment_method_id: 1} instead
-PaymentMethod.collection.dropIndex('stripe_payment_method_id_1').catch((error) => {
-  // Index doesn't exist or already dropped - this is fine
-  if (error.code !== 27) {
-    console.warn('[PaymentMethod] Non-critical: Could not drop old index:', error.message);
-  }
-});
+// Remove earlier versions of the rule above, which refused a second bank or mobile account.
+for (const old of ['stripe_payment_method_id_1', 'user_id_1_stripe_payment_method_id_1']) dropOldIndex(PaymentMethod, old);
 
 module.exports = PaymentMethod;

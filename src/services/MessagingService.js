@@ -20,7 +20,6 @@ const Notification = require('../models/Notification');
 const User = require('../models/User');
 const Campaign = require('../models/Campaign');
 const wsNotificationService = require('../websocket/NotificationService');
-const emailService = require('../utils/emailService');
 const { winstonLogger } = require('../utils/logger');
 
 /**
@@ -35,6 +34,11 @@ class MessagingError extends Error {
     this.code = code;
   }
 }
+
+const PERSON = 'display_name avatar_url role blocked deleted_at';
+
+/** Pictures sent in messages live on our own Cloudinary account. */
+const publicIdOf = (url) => /\/upload\/(?:v\d+\/)?(honestneed\/messages\/[^.?]+)/.exec(url || '')?.[1];
 
 class MessagingService {
   /**
@@ -60,7 +64,7 @@ class MessagingService {
     }
 
     if (initiatorId.toString() === recipientId.toString()) {
-      throw new MessagingError('You cannot start a conversation with yourself', 400, 'SELF_CONVERSATION');
+      throw new MessagingError('You can’t message yourself', 400, 'SELF_CONVERSATION');
     }
 
     if (!mongoose.isValidObjectId(recipientId)) {
@@ -68,9 +72,9 @@ class MessagingService {
     }
 
     // Recipient must exist
-    const recipient = await User.findById(recipientId).select('_id display_name email').lean();
-    if (!recipient) {
-      throw new MessagingError('Recipient not found', 404, 'RECIPIENT_NOT_FOUND');
+    const recipient = await User.findById(recipientId).select('blocked deleted_at').lean();
+    if (!recipient || recipient.blocked || recipient.deleted_at) {
+      throw new MessagingError('This person can’t receive messages', 404, 'RECIPIENT_NOT_FOUND');
     }
 
     // If a campaign context is provided, validate it exists
@@ -94,28 +98,32 @@ class MessagingService {
     let conversation = await Conversation.findOne({ pair_key: pairKey });
 
     if (conversation) {
-      // If the initiator previously soft-deleted the thread, restore their view.
-      const state = conversation.getParticipantState(initiatorId);
-      if (state && state.deleted) {
-        state.deleted = false;
-        state.deleted_at = null;
-        await conversation.save();
+      if (conversation.getParticipantState(initiatorId)?.deleted) {
+        await this.setState(conversation, initiatorId, { deleted: false, deleted_at: null });
       }
       return { conversation, created: false };
     }
 
-    conversation = await Conversation.create({
-      participants: [initiatorId, recipientId],
-      pair_key: pairKey,
-      context_type: contextType,
-      campaign_id: campaignId,
-      subject: subject || null,
-      created_by: initiatorId,
-      participant_state: [
-        { user_id: initiatorId, unread_count: 0 },
-        { user_id: recipientId, unread_count: 0 },
-      ],
-    });
+    await this.refuseIfBlocked(initiatorId, recipientId);
+
+    try {
+      conversation = await Conversation.create({
+        participants: [initiatorId, recipientId],
+        pair_key: pairKey,
+        context_type: contextType,
+        campaign_id: campaignId,
+        subject: subject || null,
+        created_by: initiatorId,
+        participant_state: [
+          { user_id: initiatorId, unread_count: 0 },
+          { user_id: recipientId, unread_count: 0 },
+        ],
+      });
+    } catch (error) {
+      // Two taps at once: the other one made it first.
+      if (error.code !== 11000) throw error;
+      return { conversation: await Conversation.findOne({ pair_key: pairKey }), created: false };
+    }
 
     winstonLogger.info('💬 Conversation created', {
       conversationId: conversation.conversation_id,
@@ -126,35 +134,53 @@ class MessagingService {
     return { conversation, created: true };
   }
 
+  /** Change one person's own view of a conversation, without touching the other's. */
+  static async setState(conversation, userId, fields) {
+    const set = Object.fromEntries(Object.entries(fields).map(([k, v]) => [`participant_state.$.${k}`, v]));
+    const { matchedCount } = await Conversation.updateOne(
+      { _id: conversation._id, 'participant_state.user_id': userId },
+      { $set: set },
+      { timestamps: false }
+    );
+    if (!matchedCount) throw new MessagingError('Conversation not found', 404, 'CONVERSATION_NOT_FOUND');
+    const mine = conversation.getParticipantState(userId);
+    if (mine) Object.assign(mine, fields);
+  }
+
+  /** A block covers every conversation between two people, not just the one it was set in. */
+  static async refuseIfBlocked(me, them) {
+    const shut = await Conversation.findOne({
+      participants: { $all: [me, them] },
+      'participant_state.has_blocked': true,
+    })
+      .select('participant_state')
+      .lean();
+    if (!shut) return;
+    const byMe = shut.participant_state.some((s) => s.has_blocked && String(s.user_id) === String(me));
+    throw new MessagingError(
+      byMe ? 'You’ve blocked this person. Unblock them to write to them' : 'You can’t message this person',
+      403,
+      'CONVERSATION_BLOCKED'
+    );
+  }
+
   /**
-   * Send a message within a conversation.
-   *
-   * @param {Object} params
-   * @param {Object} params.conversation - Conversation document (Mongoose)
-   * @param {string} params.senderId
-   * @param {string} [params.body='']
-   * @param {Array}  [params.attachments=[]]
-   * @param {boolean} [params.isSystem=false]
-   * @returns {Promise<Object>} The created message (lean object)
+   * Send a message in an existing conversation.
    */
-  static async sendMessage({
-    conversation,
-    senderId,
-    body = '',
-    attachments = [],
-    isSystem = false,
-  }) {
-    if (!conversation.isParticipant(senderId) && !isSystem) {
-      throw new MessagingError('You are not a participant of this conversation', 403, 'NOT_PARTICIPANT');
+  static async sendMessage({ conversation, senderId, body = '', attachments = [], isSystem = false }) {
+    if (!conversation.isParticipant(senderId)) {
+      throw new MessagingError('This isn’t your conversation', 403, 'NOT_PARTICIPANT');
     }
-
-    if (conversation.isBlocked()) {
-      throw new MessagingError('This conversation is blocked', 403, 'CONVERSATION_BLOCKED');
-    }
-
     const recipientId = conversation.getOtherParticipant(senderId);
     if (!recipientId) {
-      throw new MessagingError('Recipient could not be resolved', 400, 'NO_RECIPIENT');
+      throw new MessagingError('This person can’t receive messages', 400, 'NO_RECIPIENT');
+    }
+    const [recipient] = await Promise.all([
+      User.findById(recipientId).select('blocked deleted_at').lean(),
+      this.refuseIfBlocked(senderId, recipientId),
+    ]);
+    if (!recipient || recipient.blocked || recipient.deleted_at) {
+      throw new MessagingError('This person can’t receive messages', 403, 'RECIPIENT_GONE');
     }
 
     const message = await Message.create({
@@ -168,158 +194,88 @@ class MessagingService {
       delivered_at: new Date(),
     });
 
-    // Update conversation denormalized state
-    const snippet = (body || (attachments.length ? '[Attachment]' : '')).slice(0, 200);
-    conversation.last_message = {
-      body: snippet,
-      sender_id: senderId,
-      sent_at: message.created_at,
-      is_system: isSystem,
-    };
-    conversation.message_count += 1;
+    // In one step, so two messages sent together are both counted.
+    const now = await Conversation.findByIdAndUpdate(
+      conversation._id,
+      {
+        $set: {
+          last_message: {
+            body: (body || '').slice(0, 200),
+            sender_id: senderId,
+            sent_at: message.created_at,
+            is_system: isSystem,
+          },
+          'participant_state.$[them].archived': false,
+          'participant_state.$[them].deleted': false,
+          'participant_state.$[me].deleted': false,
+        },
+        $inc: { message_count: 1, 'participant_state.$[them].unread_count': 1 },
+      },
+      { new: true, arrayFilters: [{ 'them.user_id': recipientId }, { 'me.user_id': senderId }] }
+    );
 
-    // Increment unread for the recipient only
-    const recipientState = conversation.getParticipantState(recipientId);
-    if (recipientState) {
-      recipientState.unread_count += 1;
-      // Un-archive the thread for the recipient so new messages resurface it
-      recipientState.archived = false;
-      // Restore visibility if recipient had soft-deleted the thread
-      if (recipientState.deleted) {
-        recipientState.deleted = false;
-        recipientState.deleted_at = null;
-      }
-    }
-
-    await conversation.save();
-
-    // Fire-and-forget delivery side effects (never block the write)
-    this.dispatchDeliveries({ conversation, message, senderId, recipientId }).catch((err) => {
-      winstonLogger.error('Failed to dispatch message deliveries', {
-        messageId: message.message_id,
-        error: err.message,
-      });
+    // Best-effort: a failed notice never fails the message itself.
+    this.dispatchDeliveries({ conversation: now || conversation, message, senderId, recipientId }).catch((err) => {
+      winstonLogger.error('Failed to dispatch message deliveries', { messageId: message.message_id, error: err.message });
     });
 
     return message.toObject();
   }
 
-  /**
-   * Fan out real-time, in-app, and email notifications for a new message.
-   * Best-effort; each channel failure is isolated.
-   * @private
-   */
+  /** Tell the other person: live if they're here, and one notice per conversation in their list. */
   static async dispatchDeliveries({ conversation, message, senderId, recipientId }) {
-    if (message.is_system) {
-      // System messages still push in real time but skip personal notifications
-      this.pushRealTime(recipientId, conversation, message);
-      return;
-    }
-
-    const sender = await User.findById(senderId)
-      .select('display_name avatar_url')
-      .lean();
+    const sender = message.is_system ? null : await User.findById(senderId).select('display_name').lean();
     const senderName = sender?.display_name || 'Someone';
+    const id = conversation.conversation_id;
+    this.push(recipientId, 'new_message', {
+      conversation_id: id,
+      message_id: message.message_id,
+      sender_id: message.sender_id,
+      sender_name: message.is_system ? null : senderName,
+      body: message.body,
+      attachments: message.attachments,
+      is_system: message.is_system,
+      context_type: conversation.context_type,
+      campaign_id: conversation.campaign_id || null,
+      created_at: message.created_at,
+    });
 
-    // 1) Real-time WebSocket push (queued if recipient offline)
-    this.pushRealTime(recipientId, conversation, message, senderName);
+    const theirs = conversation.getParticipantState(recipientId);
+    if (message.is_system || theirs?.muted) return;
 
-    // 2) In-app notification record
-    const recipientState = conversation.getParticipantState(recipientId);
-    const muted = recipientState?.muted;
-
-    if (!muted) {
-      try {
-        // Persist + push the bell notification through the unified dispatcher.
-        // Realtime chat delivery is already handled by pushRealTime() above and
-        // the transactional email below, so restrict this to the in-app channel
-        // to avoid a duplicate email.
-        const NotificationDispatcher = require('./NotificationDispatcher');
-        await NotificationDispatcher.notify({
-          userId: recipientId,
-          type: 'new_message',
-          data: {
-            conversation_id: conversation.conversation_id,
-            campaign_id: conversation.campaign_id || undefined,
-            user_id: senderId,
-            sender_name: senderName,
-            supporter_name: senderName,
-            preview:
-              message.body && message.body.length
-                ? message.body.slice(0, 140)
-                : 'Sent you an attachment',
-            message_id: message.message_id,
-            context_type: conversation.context_type,
-          },
-          overrides: {
-            title: `New message from ${senderName}`,
-            message:
-              message.body && message.body.length
-                ? message.body.slice(0, 140)
-                : 'Sent you an attachment',
-            action_url: `/messages?c=${conversation.conversation_id}`,
-            icon_emoji: '💬',
-            color: 'info',
-            channels: ['in_app'],
-          },
-        });
-      } catch (err) {
-        winstonLogger.error('Failed to create in-app message notification', {
-          recipientId: recipientId.toString(),
-          error: err.message,
-        });
-      }
-
-      // 3) Best-effort transactional email
-      try {
-        const recipient = await User.findById(recipientId)
-          .select('email display_name')
-          .lean();
-        if (recipient?.email && typeof emailService.sendNewMessageEmail === 'function') {
-          await emailService.sendNewMessageEmail(recipient.email, {
-            recipientName: recipient.display_name,
-            senderName,
-            preview:
-              message.body && message.body.length
-                ? message.body.slice(0, 200)
-                : 'Sent you an attachment',
-            conversationId: conversation.conversation_id,
-          });
-        }
-      } catch (err) {
-        winstonLogger.warn('Failed to send message email (non-fatal)', {
-          recipientId: recipientId.toString(),
-          error: err.message,
-        });
-      }
-    }
+    const waiting = theirs?.unread_count || 1;
+    const preview = message.body ? message.body.slice(0, 140) : 'Sent you a photo';
+    // Email only the first one they haven't read, and only when they aren't here to see it.
+    const email = waiting === 1 && !wsNotificationService.isOnline(recipientId);
+    const NotificationDispatcher = require('./NotificationDispatcher');
+    await NotificationDispatcher.notify({
+      userId: recipientId,
+      type: 'new_message',
+      data: {
+        conversation_id: id,
+        campaign_id: conversation.campaign_id || undefined,
+        user_id: senderId,
+        sender_name: senderName,
+        preview,
+        message_id: message.message_id,
+        context_type: conversation.context_type,
+      },
+      overrides: {
+        title: waiting > 1 ? `${waiting} new messages from ${senderName}` : `New message from ${senderName}`,
+        message: preview,
+        action_url: `/messages?c=${id}`,
+        channels: email ? ['in_app', 'email'] : ['in_app'],
+        replaces: { 'data.custom_data.conversation_id': id },
+      },
+    });
   }
 
-  /**
-   * Push a real-time message event over WebSocket.
-   * @private
-   */
-  static pushRealTime(recipientId, conversation, message, senderName = null) {
+  /** Send something to a person's open pages, if they have any. */
+  static push(userId, type, data) {
     try {
-      wsNotificationService.notifyUser(recipientId.toString(), {
-        type: 'new_message',
-        data: {
-          conversation_id: conversation.conversation_id,
-          message_id: message.message_id,
-          sender_id: message.sender_id,
-          sender_name: senderName,
-          body: message.body,
-          attachments: message.attachments,
-          is_system: message.is_system,
-          context_type: conversation.context_type,
-          campaign_id: conversation.campaign_id || null,
-          created_at: message.created_at,
-        },
-      });
+      wsNotificationService.notifyUser(String(userId), { type, data });
     } catch (err) {
-      winstonLogger.warn('Real-time message push failed (non-fatal)', {
-        error: err.message,
-      });
+      winstonLogger.warn('Live message not pushed', { type, error: err.message });
     }
   }
 
@@ -351,6 +307,9 @@ class MessagingService {
       },
     };
 
+    // A conversation someone opened but never wrote in is only theirs to see.
+    query.$or = [{ message_count: { $gt: 0 } }, { created_by: userId }];
+
     if (contextType) {
       query.context_type = contextType;
     }
@@ -366,7 +325,7 @@ class MessagingService {
         .sort({ 'last_message.sent_at': -1, updated_at: -1 })
         .skip(skip)
         .limit(limit)
-        .populate('participants', 'display_name avatar_url role')
+        .populate('participants', PERSON)
         .populate('campaign_id', 'title')
         .lean(),
       Conversation.countDocuments(query),
@@ -402,6 +361,10 @@ class MessagingService {
         (p) => (p._id || p).toString() !== userId.toString()
       ) || null;
 
+    const cleared = myState.cleared_at && conversation.last_message?.sent_at <= myState.cleared_at;
+    const gone = !other || !!(other.blocked || other.deleted_at);
+    const blockedBy = (conversation.participant_state || []).filter((s) => s.has_blocked).map((s) => String(s.user_id));
+
     return {
       id: conversation._id,
       conversation_id: conversation.conversation_id,
@@ -409,15 +372,21 @@ class MessagingService {
       campaign: conversation.campaign_id || null,
       subject: conversation.subject,
       status: conversation.status,
-      other_participant: other,
-      last_message: conversation.last_message,
+      other_participant: other && {
+        _id: other._id || other,
+        display_name: other.deleted_at ? 'Closed account' : other.display_name,
+        avatar_url: other.deleted_at ? null : other.avatar_url,
+        role: other.role,
+      },
+      /** Their account is closed or suspended, so nothing can be sent. */
+      unavailable: gone,
+      last_message: cleared ? null : conversation.last_message,
       message_count: conversation.message_count,
       unread_count: myState.unread_count || 0,
       archived: !!myState.archived,
       muted: !!myState.muted,
-      is_blocked:
-        conversation.status === 'blocked' ||
-        (conversation.participant_state || []).some((s) => s.has_blocked),
+      is_blocked: blockedBy.length > 0,
+      blocked_by_me: blockedBy.includes(String(userId)),
       created_at: conversation.created_at,
       updated_at: conversation.updated_at,
     };
@@ -439,7 +408,7 @@ class MessagingService {
     }
 
     if (!conversation.isParticipant(userId)) {
-      throw new MessagingError('You do not have access to this conversation', 403, 'NOT_PARTICIPANT');
+      throw new MessagingError('Conversation not found', 404, 'CONVERSATION_NOT_FOUND');
     }
 
     return conversation;
@@ -464,8 +433,9 @@ class MessagingService {
       deleted_for: { $ne: userId },
     };
 
-    if (before) {
-      query.created_at = { $lt: new Date(before) };
+    const cleared = conversation.getParticipantState(userId)?.cleared_at;
+    if (before || cleared) {
+      query.created_at = { ...(before && { $lt: new Date(before) }), ...(cleared && { $gt: cleared }) };
     }
 
     const skip = (page - 1) * limit;
@@ -492,118 +462,118 @@ class MessagingService {
   }
 
   /**
-   * Mark a conversation as read for a user: zero their unread count and stamp
-   * unread inbound messages as read.
-   *
-   * @param {Object} conversation - Conversation document
-   * @param {string} userId
-   * @returns {Promise<{ marked: number }>}
+   * Mark everything in a conversation as read, along with the notices about it.
    */
   static async markConversationRead(conversation, userId) {
-    const state = conversation.getParticipantState(userId);
-    if (state) {
-      state.unread_count = 0;
-      state.last_read_at = new Date();
-      await conversation.save();
-    }
+    const now = new Date();
+    const [, result] = await Promise.all([
+      this.setState(conversation, userId, { unread_count: 0, last_read_at: now }),
+      Message.updateMany(
+        { conversation_id: conversation._id, recipient_id: userId, read: false },
+        { $set: { read: true, read_at: now } }
+      ),
+      Notification.updateMany(
+        { user_id: userId, type: 'new_message', read: false, 'data.custom_data.conversation_id': conversation.conversation_id },
+        { $set: { read: true, read_at: now } }
+      ),
+    ]);
 
-    const result = await Message.updateMany(
-      { conversation_id: conversation._id, recipient_id: userId, read: false },
-      { $set: { read: true, read_at: new Date() } }
-    );
-
-    // Notify the sender(s) of read receipt in real time
     const other = conversation.getOtherParticipant(userId);
-    if (other) {
-      try {
-        wsNotificationService.notifyUser(other.toString(), {
-          type: 'messages_read',
-          data: {
-            conversation_id: conversation.conversation_id,
-            read_by: userId,
-            read_at: new Date().toISOString(),
-          },
-        });
-      } catch (err) {
-        winstonLogger.debug('Read-receipt push failed (non-fatal)', { error: err.message });
-      }
+    if (other && result.modifiedCount) {
+      this.push(other, 'messages_read', {
+        conversation_id: conversation.conversation_id,
+        read_by: userId,
+        read_at: now.toISOString(),
+      });
     }
 
     return { marked: result.modifiedCount || 0 };
   }
 
-  /**
-   * Edit a message (sender only, not a system message).
-   * @returns {Promise<Object>} Updated message (lean)
-   */
-  static async editMessage({ messageId, userId, body }) {
+  /** The message, if it's this person's own to change. */
+  static async ownMessage(messageId, userId) {
     const message = await this.findMessage(messageId);
+    const conversation = await Conversation.findById(message.conversation_id);
+    if (!conversation?.isParticipant(userId)) {
+      throw new MessagingError('Message not found', 404, 'MESSAGE_NOT_FOUND');
+    }
+    return { message, conversation, mine: String(message.sender_id) === String(userId) && !message.is_system };
+  }
 
-    if (message.sender_id.toString() !== userId.toString()) {
-      throw new MessagingError('You can only edit your own messages', 403, 'NOT_MESSAGE_OWNER');
-    }
-    if (message.is_system) {
-      throw new MessagingError('System messages cannot be edited', 400, 'SYSTEM_MESSAGE');
-    }
-    if (message.is_deleted) {
-      throw new MessagingError('Cannot edit a deleted message', 400, 'MESSAGE_DELETED');
-    }
+  static async editMessage({ messageId, userId, body }) {
+    const { message, conversation, mine } = await this.ownMessage(messageId, userId);
+    if (!mine) throw new MessagingError('You can only edit your own messages', 403, 'NOT_MESSAGE_OWNER');
+    if (message.is_deleted) throw new MessagingError('That message was deleted', 400, 'MESSAGE_DELETED');
+    await this.refuseIfBlocked(userId, message.recipient_id);
 
     message.body = body;
     message.edited = true;
     message.edited_at = new Date();
     await message.save();
-
-    // Reflect edit in conversation snapshot if this was the latest message
-    const conversation = await Conversation.findById(message.conversation_id);
-    if (
-      conversation &&
-      conversation.last_message &&
-      conversation.last_message.sent_at &&
-      message.created_at.getTime() === conversation.last_message.sent_at.getTime()
-    ) {
-      conversation.last_message.body = body.slice(0, 200);
-      await conversation.save();
-    }
+    await this.refreshPreview(conversation);
+    this.push(message.recipient_id, 'message_changed', {
+      conversation_id: conversation.conversation_id,
+      message_id: message.message_id,
+      body,
+      edited: true,
+    });
 
     return message.toObject();
   }
 
   /**
-   * Delete a message. Default is per-user (hide for me). The sender may delete
-   * for everyone (hard delete) via `forEveryone`.
-   *
-   * @param {Object} params
-   * @param {string} params.messageId
-   * @param {string} params.userId
-   * @param {boolean} [params.forEveryone=false]
-   * @returns {Promise<{ deleted: boolean, scope: string }>}
+   * Delete a message, for this person only or (their own) for everyone.
    */
   static async deleteMessage({ messageId, userId, forEveryone = false }) {
-    const message = await this.findMessage(messageId);
+    const { message, conversation, mine } = await this.ownMessage(messageId, userId);
 
-    const conversation = await Conversation.findById(message.conversation_id);
-    if (!conversation || !conversation.isParticipant(userId)) {
-      throw new MessagingError('You do not have access to this message', 403, 'NOT_PARTICIPANT');
+    if (!forEveryone) {
+      await Message.updateOne({ _id: message._id }, { $addToSet: { deleted_for: userId } });
+      return { deleted: true, scope: 'self' };
     }
+    if (!mine) throw new MessagingError('You can only delete your own messages for everyone', 403, 'NOT_MESSAGE_OWNER');
 
-    if (forEveryone) {
-      if (message.sender_id.toString() !== userId.toString()) {
-        throw new MessagingError('Only the sender can delete a message for everyone', 403, 'NOT_MESSAGE_OWNER');
-      }
-      message.is_deleted = true;
-      message.deleted_at = new Date();
-      message.body = '';
-      message.attachments = [];
-      await message.save();
-      return { deleted: true, scope: 'everyone' };
+    // Whoever flips the flag does the rest, so a double tap can't count twice.
+    const was = await Message.findOneAndUpdate(
+      { _id: message._id, is_deleted: false },
+      { $set: { is_deleted: true, deleted_at: new Date(), body: '', attachments: [] } }
+    );
+    if (was) {
+      await Promise.all([
+        this.refreshPreview(conversation),
+        !was.read &&
+          Conversation.updateOne(
+            { _id: conversation._id, participant_state: { $elemMatch: { user_id: was.recipient_id, unread_count: { $gt: 0 } } } },
+            { $inc: { 'participant_state.$.unread_count': -1 } },
+            { timestamps: false }
+          ),
+        Notification.deleteMany({ user_id: was.recipient_id, type: 'new_message', 'data.custom_data.message_id': was.message_id }),
+      ]);
+      this.push(was.recipient_id, 'message_changed', {
+        conversation_id: conversation.conversation_id,
+        message_id: was.message_id,
+        deleted: true,
+      });
+      const { deleteFromCloudinary } = require('../utils/cloudinaryUpload');
+      was.attachments.map((a) => publicIdOf(a.url)).filter(Boolean).forEach((id) => deleteFromCloudinary(id).catch(() => {}));
     }
+    return { deleted: true, scope: 'everyone' };
+  }
 
-    if (!message.deleted_for.some((id) => id.toString() === userId.toString())) {
-      message.deleted_for.push(userId);
-      await message.save();
-    }
-    return { deleted: true, scope: 'self' };
+  /** The list shows the newest message that still exists. */
+  static async refreshPreview(conversation) {
+    const last = await Message.findOne({ conversation_id: conversation._id, is_deleted: false }).sort({ created_at: -1 }).lean();
+    await Conversation.updateOne(
+      { _id: conversation._id },
+      {
+        $set: {
+          last_message: last
+            ? { body: last.body.slice(0, 200), sender_id: last.sender_id, sent_at: last.created_at, is_system: last.is_system }
+            : { body: null, sender_id: null, sent_at: null, is_system: false },
+        },
+      },
+      { timestamps: false }
+    );
   }
 
   /**
@@ -621,53 +591,35 @@ class MessagingService {
     return message;
   }
 
-  /**
-   * Toggle a per-participant boolean flag (archived / muted).
-   * @param {Object} conversation
-   * @param {string} userId
-   * @param {'archived'|'muted'} flag
-   * @param {boolean} value
-   */
+  /** Turn one of a person's own switches on or off (archived, muted). */
   static async setParticipantFlag(conversation, userId, flag, value) {
-    const state = conversation.getParticipantState(userId);
-    if (!state) {
-      throw new MessagingError('Participant state not found', 404, 'STATE_NOT_FOUND');
-    }
-    state[flag] = value;
-    await conversation.save();
+    await this.setState(conversation, userId, { [flag]: value });
     return { [flag]: value };
   }
 
-  /**
-   * Block or unblock the other participant.
-   * Blocking sets conversation.status to 'blocked'; unblocking restores
-   * 'active' only if neither participant still blocks.
-   */
+  /** Block or unblock the other person, in every conversation the two share. */
   static async setBlock(conversation, userId, blocked) {
-    const state = conversation.getParticipantState(userId);
-    if (!state) {
-      throw new MessagingError('Participant state not found', 404, 'STATE_NOT_FOUND');
-    }
-    state.has_blocked = blocked;
-
-    const anyoneBlocks = conversation.participant_state.some((s) => s.has_blocked);
-    conversation.status = anyoneBlocks ? 'blocked' : 'active';
-    await conversation.save();
-
-    return { blocked, conversation_status: conversation.status };
+    const pair = { participants: { $all: conversation.participants } };
+    await Conversation.updateMany(
+      pair,
+      { $set: { 'participant_state.$[me].has_blocked': blocked } },
+      { arrayFilters: [{ 'me.user_id': conversation.getParticipantState(userId)?.user_id }], timestamps: false }
+    );
+    const shut = blocked || !!(await Conversation.exists({ ...pair, 'participant_state.has_blocked': true }));
+    await Conversation.updateMany(pair, { $set: { status: shut ? 'blocked' : 'active' } }, { timestamps: false });
+    return { blocked, conversation_status: shut ? 'blocked' : 'active' };
   }
 
-  /**
-   * Soft-delete (hide) a conversation for a user.
-   */
+  /** Remove a conversation from this person's list. What came before stays gone if it starts again. */
   static async deleteConversationForUser(conversation, userId) {
-    const state = conversation.getParticipantState(userId);
-    if (state) {
-      state.deleted = true;
-      state.deleted_at = new Date();
-      state.unread_count = 0;
-      await conversation.save();
-    }
+    const now = new Date();
+    await Promise.all([
+      this.setState(conversation, userId, { deleted: true, deleted_at: now, cleared_at: now, unread_count: 0 }),
+      Notification.updateMany(
+        { user_id: userId, type: 'new_message', read: false, 'data.custom_data.conversation_id': conversation.conversation_id },
+        { $set: { read: true, read_at: now } }
+      ),
+    ]);
     return { deleted: true };
   }
 

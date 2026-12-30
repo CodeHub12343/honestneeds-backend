@@ -28,9 +28,18 @@ const VolunteerHourLog = require('../models/VolunteerHourLog');
 const winstonLogger = require('../utils/winstonLogger');
 
 // Transaction statuses that represent money that actually landed.
+/** Campaigns anyone can see. Drafts and refused ones never count. */
+const PUBLIC_STATUSES = ['active', 'paused', 'completed'];
+/** A campaign's money goal, in cents. */
+const MONEY_GOAL = {
+  $sum: { $map: { input: { $filter: { input: { $ifNull: ['$goals', []] }, cond: { $eq: ['$$this.goal_type', 'fundraising'] } } }, in: '$$this.target_amount' } },
+};
 const SETTLED_STATUSES = ['verified', 'approved'];
 // Sponsorship statuses that represent committed/active money.
-const ACTIVE_SPONSORSHIP_STATUSES = ['active', 'suspended', 'expired'];
+const ACTIVE_SPONSORSHIP_STATUSES = ['pending_onboarding', 'active', 'suspended', 'expired'];
+// Sponsorships are kept in dollars, everything else here in cents.
+const SPONSOR_GROSS = { $sum: { $multiply: ['$grossAmount', 100] } };
+const SPONSOR_NET = { $sum: { $multiply: ['$netAmount', 100] } };
 
 const PERIOD_DAYS = { day: 1, week: 7, month: 30, quarter: 90, year: 365, all: null };
 
@@ -111,12 +120,12 @@ const AdvancedAnalyticsService = {
           $group: {
             _id: null,
             count: { $sum: 1 },
-            gross: { $sum: '$grossAmount' },
+            gross: SPONSOR_GROSS,
             platform_fee: { $sum: '$platformFee' },
           },
         },
       ]),
-      BusinessProfile.countDocuments({ deleted_at: null }),
+      BusinessProfile.countDocuments({ deleted_at: null, status: 'active' }),
       this._campaignCategoryMix(donationMatch),
       this._campaignGeoDistribution(),
     ]);
@@ -170,10 +179,10 @@ const AdvancedAnalyticsService = {
    */
   async _campaignCategoryMix() {
     const rows = await Campaign.aggregate([
-      { $match: { is_deleted: { $ne: true } } },
+      { $match: { is_deleted: { $ne: true }, status: { $in: PUBLIC_STATUSES } } },
       {
         $group: {
-          _id: { $ifNull: ['$category', 'uncategorized'] },
+          _id: { $ifNull: ['$need_type', 'other'] },
           campaigns: { $sum: 1 },
           raised_cents: { $sum: '$metrics.total_donation_amount' },
         },
@@ -364,42 +373,38 @@ const AdvancedAnalyticsService = {
 
     const businessObjId = business._id;
 
-    const [sponsorshipAgg, giveawayAgg, claimAgg, sponsorshipTimeline] = await Promise.all([
+    const [sponsorshipAgg, giveawayAgg, sent, sponsorshipTimeline] = await Promise.all([
       Sponsorship.aggregate([
         { $match: { businessId: businessObjId, status: { $in: ACTIVE_SPONSORSHIP_STATUSES } } },
         {
           $group: {
             _id: null,
             count: { $sum: 1 },
-            gross: { $sum: '$grossAmount' },
-            net: { $sum: '$netAmount' },
+            gross: SPONSOR_GROSS,
+            net: SPONSOR_NET,
           },
         },
       ]),
       BusinessGiveaway.aggregate([
-        { $match: { business_id: businessObjId, deleted_at: null } },
+        { $match: { business_id: businessObjId, deleted_at: null, status: { $in: ['active', 'drawing_complete', 'fulfilled'] } } },
         {
           $group: {
             _id: null,
             count: { $sum: 1 },
             total_entries: { $sum: '$entries_count' },
-            total_winners: { $sum: '$winners_count' },
-            total_prize_value_cents: { $sum: '$estimated_value_cents' },
+            total_winners: { $sum: { $cond: [{ $in: ['$status', ['drawing_complete', 'fulfilled']] }, { $min: ['$winners_count', '$entries_count'] }, 0] } },
           },
         },
       ]),
       // Winners who actually received their prize.
-      GiveawayClaim.countDocuments({
-        business_id: businessObjId,
-        status: { $in: ['fulfilled', 'redeemed', 'shipped'] },
-      }),
+      GiveawayClaim.sentBy(businessObjId),
       Sponsorship.aggregate([
         { $match: { businessId: businessObjId, status: { $in: ACTIVE_SPONSORSHIP_STATUSES } } },
         {
           $group: {
             _id: { $dateToString: { format: '%Y-%m', date: '$createdAt' } },
             count: { $sum: 1 },
-            gross: { $sum: '$grossAmount' },
+            gross: SPONSOR_GROSS,
           },
         },
         { $sort: { _id: 1 } },
@@ -411,10 +416,9 @@ const AdvancedAnalyticsService = {
       count: 0,
       total_entries: 0,
       total_winners: 0,
-      total_prize_value_cents: 0,
     };
 
-    const totalContributedCents = (sp.gross || 0) + (gv.total_prize_value_cents || 0);
+    const totalContributedCents = (sp.gross || 0) + sent.value;
 
     return {
       business_id: businessObjId.toString(),
@@ -424,7 +428,7 @@ const AdvancedAnalyticsService = {
       impact_summary: {
         total_contributed_dollars: centsToDollars(totalContributedCents),
         people_reached: gv.total_entries,
-        prizes_fulfilled: claimAgg,
+        prizes_fulfilled: sent.count,
         profile_views: business.stats?.profile_views || 0,
       },
       sponsorships: {
@@ -436,7 +440,7 @@ const AdvancedAnalyticsService = {
         count: gv.count,
         total_entries: gv.total_entries,
         winners: gv.total_winners,
-        prize_value_dollars: centsToDollars(gv.total_prize_value_cents),
+        prize_value_dollars: centsToDollars(sent.value),
       },
       contribution_timeline: sponsorshipTimeline.map((t) => ({
         month: t._id,
@@ -476,8 +480,8 @@ const AdvancedAnalyticsService = {
           $group: {
             _id: null,
             count: { $sum: 1 },
-            gross: { $sum: '$grossAmount' },
-            net: { $sum: '$netAmount' },
+            gross: SPONSOR_GROSS,
+            net: SPONSOR_NET,
           },
         },
       ]),
@@ -487,7 +491,7 @@ const AdvancedAnalyticsService = {
           $group: {
             _id: '$tierName',
             count: { $sum: 1 },
-            gross: { $sum: '$grossAmount' },
+            gross: SPONSOR_GROSS,
           },
         },
         { $sort: { gross: -1 } },
@@ -501,7 +505,7 @@ const AdvancedAnalyticsService = {
     let giveawayReach = 0;
     if (business) {
       const reach = await BusinessGiveaway.aggregate([
-        { $match: { business_id: business._id, deleted_at: null } },
+        { $match: { business_id: business._id, deleted_at: null, status: { $in: ['active', 'drawing_complete', 'fulfilled'] } } },
         { $group: { _id: null, entries: { $sum: '$entries_count' } } },
       ]);
       giveawayReach = reach[0]?.entries || 0;
@@ -564,9 +568,14 @@ const AdvancedAnalyticsService = {
         transaction_type: 'donation',
         status: { $in: SETTLED_STATUSES },
       }),
-      Campaign.countDocuments({ status: 'completed', is_deleted: { $ne: true } }),
+      Campaign.countDocuments({
+        is_deleted: { $ne: true },
+        status: { $in: PUBLIC_STATUSES },
+        goals: { $elemMatch: { goal_type: 'fundraising', target_amount: { $gt: 0 } } },
+        $expr: { $gte: ['$metrics.total_donation_amount', MONEY_GOAL] },
+      }),
       Campaign.countDocuments({ status: 'active', is_deleted: { $ne: true } }),
-      BusinessProfile.countDocuments({ deleted_at: null }),
+      BusinessProfile.countDocuments({ deleted_at: null, status: 'active' }),
       VolunteerHourLog.aggregate([
         { $match: { status: 'verified' } },
         { $group: { _id: null, hours: { $sum: '$hours' }, logs: { $sum: 1 } } },
@@ -602,15 +611,15 @@ const AdvancedAnalyticsService = {
       groupBy
     ] || '$location.state';
 
-    const match = { is_deleted: { $ne: true } };
-    if (country) match['location.country'] = country;
-    if (state) match['location.state'] = state;
+    const match = { is_deleted: { $ne: true }, status: { $in: PUBLIC_STATUSES }, [field.slice(1)]: { $nin: [null, ''] } };
+    if (country) match['location.country'] = { $eq: String(country), $nin: [null, ''] };
+    if (state) match['location.state'] = { $eq: String(state), $nin: [null, ''] };
 
     const rows = await Campaign.aggregate([
       { $match: match },
       {
         $group: {
-          _id: { $ifNull: [field, 'Unknown'] },
+          _id: field,
           campaigns: { $sum: 1 },
           active_campaigns: {
             $sum: { $cond: [{ $eq: ['$status', 'active'] }, 1, 0] },
@@ -621,11 +630,11 @@ const AdvancedAnalyticsService = {
           raised_cents: { $sum: '$metrics.total_donation_amount' },
           donations: { $sum: '$metrics.total_donations' },
           volunteers: { $sum: '$metrics.total_volunteers' },
-          goal_cents: { $sum: '$goal_amount' },
+          goal_cents: { $sum: MONEY_GOAL },
         },
       },
-      { $sort: { raised_cents: -1 } },
-      { $limit: Math.min(200, parseInt(limit, 10) || 50) },
+      { $sort: { raised_cents: -1, campaigns: -1, _id: 1 } },
+      { $limit: Math.min(200, Math.max(1, parseInt(limit, 10) || 50)) },
     ]);
 
     return {

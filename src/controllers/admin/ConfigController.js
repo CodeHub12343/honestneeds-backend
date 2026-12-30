@@ -3,7 +3,6 @@
  */
 
 const ConfigService = require('../../services/admin/ConfigService');
-const FeatureFlagService = require('../../services/FeatureFlagService');
 const { asyncHandler, ok, parsePagination } = require('./helpers');
 
 const ConfigController = {
@@ -12,11 +11,6 @@ const ConfigController = {
    * default) alongside the current value — so the admin UI can render real
    * toggles instead of asking someone to hand-edit raw JSON.
    */
-  getFeatureFlags: asyncHandler(async (req, res) => {
-    const data = await FeatureFlagService.describe();
-    return ok(res, { flags: data });
-  }),
-
   getAll: asyncHandler(async (req, res) => {
     const data = await ConfigService.getAll();
     return ok(res, data);
@@ -41,14 +35,13 @@ const ConfigController = {
     return ok(res, data);
   }),
 
+  countAudience: asyncHandler(async (req, res) => ok(res, { count: await ConfigService.countAudience() })),
+
   createBroadcast: asyncHandler(async (req, res) => {
     const data = await ConfigService.createBroadcast({
       title: req.body?.title,
       message: req.body?.message,
-      type: req.body?.type,
-      priority: req.body?.priority,
-      targetSegments: req.body?.targetSegments,
-      scheduledFor: req.body?.scheduledFor,
+      confirmCount: req.body?.confirm_count,
       adminId: req.adminUser._id,
       req,
     });

@@ -12,8 +12,7 @@ const SupportController = require('../controllers/SupportController');
 
 const router = express.Router();
 
-// A spammer can't open 100 tickets in a minute — the "one open per user"
-// unique index catches most of it, but this stops the retry storm.
+// Stops anyone opening a flood of conversations.
 const createLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
   max: 5,
@@ -29,6 +28,10 @@ const replyLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
+
+router.param('id', (req, res, next, id) =>
+  /^[a-f\d]{24}$/i.test(id) ? next() : res.status(404).json({ success: false, error: { code: 'TICKET_NOT_FOUND', message: 'We couldn’t find that conversation' } })
+);
 
 router.get('/tickets', authMiddleware, SupportController.listMine);
 router.post('/tickets', authMiddleware, createLimiter, SupportController.createTicket);

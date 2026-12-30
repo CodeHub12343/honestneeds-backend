@@ -12,8 +12,8 @@ const GamificationController = require('../controllers/GamificationController');
 const {
   authMiddleware,
   optionalAuthMiddleware,
-  requireAdmin,
 } = require('../middleware/authMiddleware');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 
 // ── Profile / XP / Badges (RG-02, RG-03) ────────────────────────────────
 router.get('/me', authMiddleware, GamificationController.getMyProfile);
@@ -60,18 +60,18 @@ router.post('/teams/:id/leave', authMiddleware, GamificationController.leaveTeam
 
 // ── RG-08/20/21 Community Challenges ──────────────────────────────────────
 router.get('/challenges', GamificationController.listChallenges);
-router.post('/challenges', requireAdmin, GamificationController.createChallenge);
+router.post('/challenges', staff(PERMISSIONS.MARKETING_SEND), GamificationController.createChallenge);
 router.get('/challenges/:idOrSlug', GamificationController.getChallenge);
 
 // ── RG-11 Treasure Hunts ──────────────────────────────────────────────────
 router.get('/treasure-hunts', GamificationController.listHunts);
-router.post('/treasure-hunts', requireAdmin, GamificationController.createHunt);
+router.post('/treasure-hunts', staff(PERMISSIONS.MARKETING_SEND), GamificationController.createHunt);
 router.get('/treasure-hunts/:idOrSlug', optionalAuthMiddleware, GamificationController.getHunt);
 router.post('/treasure-hunts/:idOrSlug/find', authMiddleware, GamificationController.findStop);
 
 // ── RG-19 Miracle Mode ────────────────────────────────────────────────────
 router.get('/miracle-mode', GamificationController.getMiracleCampaigns);
-router.post('/miracle-mode/:campaignId/activate', authMiddleware, GamificationController.activateMiracleMode);
-router.post('/miracle-mode/:campaignId/deactivate', authMiddleware, GamificationController.deactivateMiracleMode);
+router.post('/miracle-mode/:campaignId/activate', staff(PERMISSIONS.CAMPAIGN_MODERATION_ACT), GamificationController.activateMiracleMode);
+router.post('/miracle-mode/:campaignId/deactivate', staff(PERMISSIONS.CAMPAIGN_MODERATION_ACT), GamificationController.deactivateMiracleMode);
 
 module.exports = router;

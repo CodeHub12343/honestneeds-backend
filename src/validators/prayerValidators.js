@@ -25,6 +25,7 @@ const prayerSubmissionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('tap'),
     is_anonymous: z.boolean().optional().default(false),
+    supporter_name: z.string().trim().max(100, 'Keep the name under 100 characters').optional(),
   }),
 
   // Text prayer
@@ -32,15 +33,18 @@ const prayerSubmissionSchema = z.discriminatedUnion('type', [
     type: z.literal('text'),
     content: z
       .string()
-      .min(1, 'Prayer cannot be empty')
-      .max(1000, 'Prayer cannot exceed 1000 characters'),
+      .trim()
+      .min(1, 'Write your prayer first')
+      .max(1000, 'Keep your prayer under 1,000 characters'),
     is_anonymous: z.boolean().optional().default(false),
+    supporter_name: z.string().trim().max(100, 'Keep the name under 100 characters').optional(),
   }),
 
   // Voice prayer
   z.object({
     type: z.literal('voice'),
     is_anonymous: z.boolean().optional().default(false),
+    supporter_name: z.string().trim().max(100, 'Keep the name under 100 characters').optional(),
     audio_duration_seconds: z
       .number()
       .min(1, 'Audio too short')
@@ -52,6 +56,7 @@ const prayerSubmissionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('video'),
     is_anonymous: z.boolean().optional().default(false),
+    supporter_name: z.string().trim().max(100, 'Keep the name under 100 characters').optional(),
     video_duration_seconds: z
       .number()
       .min(1, 'Video too short')
@@ -68,13 +73,9 @@ const prayerApprovalSchema = z.object({
 
 // Prayer report schema
 const prayerReportSchema = z.object({
-  reason: z.enum([
-    'spam',
-    'profanity',
-    'inappropriate',
-    'harassment',
-    'other',
-  ]),
+  reason: z.enum(['spam', 'profanity', 'inappropriate', 'harassment', 'other'], {
+    errorMap: () => ({ message: 'Choose what’s wrong with it' }),
+  }),
   details: z.string().max(500).optional(),
 });
 

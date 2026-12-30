@@ -1,3 +1,4 @@
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 /**
@@ -81,7 +82,7 @@ const activityLogSchema = new mongoose.Schema(
     },
     // Metadata about the action
     metadata: {
-      ip_address: String,
+      ip_address: { type: String, set: hideAddress },
       user_agent: String,
       source: {
         type: String,

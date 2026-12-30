@@ -3,6 +3,7 @@
  * Tracks referral visits and conversions (donations)
  */
 
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 const referralTrackingSchema = new mongoose.Schema(
@@ -43,7 +44,7 @@ const referralTrackingSchema = new mongoose.Schema(
         visitor_id: mongoose.Schema.Types.ObjectId, // Can be null if visitor wasn't logged in
         visited_at: Date,
         device: String,
-        ip_address: String,
+        ip_address: { type: String, set: hideAddress },
         user_agent: String,
       },
     ],

@@ -135,6 +135,10 @@ const BusinessProfileSchema = new mongoose.Schema(
       index: true,
     },
     suspended_reason: { type: String, default: null },
+    // What to go back to when a suspension is lifted
+    // Hidden because its owner's account was closed or suspended, so it can come back with them
+    hidden_with_account: { type: Boolean, default: false },
+    status_before_suspension: { type: String, enum: ['active', 'hidden', null], default: null },
 
     // ── Denormalised counters (kept fresh by services) ──────────
     stats: {
@@ -202,7 +206,7 @@ BusinessProfileSchema.methods.getPublicProfile = function getPublicProfile() {
     location: this.location,
     mission_statement: this.mission_statement,
     is_verified: this.is_verified,
-    verification_status: this.verification_status,
+    verification_status: this.is_verified ? 'verified' : 'unverified',
     stats: {
       total_sponsored_cents: this.stats?.total_sponsored_cents || 0,
       sponsorships_count: this.stats?.sponsorships_count || 0,

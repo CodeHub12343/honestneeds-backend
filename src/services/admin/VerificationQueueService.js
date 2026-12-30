@@ -11,10 +11,9 @@
  */
 
 const IdentityVerification = require('../../models/IdentityVerification');
-const User = require('../../models/User');
+const VerificationService = require('../VerificationService');
 const AuditService = require('./AuditService');
 
-const ASSET_RETENTION_DAYS = 90;
 
 class VerificationQueueService {
   /**
@@ -74,52 +73,7 @@ class VerificationQueueService {
    * and schedules asset purge.
    */
   static async approve(submissionId, { adminId, notes, tier, req } = {}) {
-    const submission = await IdentityVerification.findById(submissionId);
-    if (!submission) {
-      const err = new Error('Verification submission not found');
-      err.statusCode = 404;
-      err.code = 'SUBMISSION_NOT_FOUND';
-      throw err;
-    }
-    if (submission.status === 'approved') {
-      const err = new Error('Submission already approved');
-      err.statusCode = 409;
-      err.code = 'ALREADY_APPROVED';
-      throw err;
-    }
-
-    const before = { status: submission.status };
-    submission.status = 'approved';
-    submission.reviewer_id = adminId;
-    submission.review_notes = notes || null;
-    submission.rejection_reason = null;
-    submission.reviewed_at = new Date();
-    submission.purge_after = new Date(Date.now() + ASSET_RETENTION_DAYS * 86400000);
-    await submission.save();
-
-    // Sync user trust state.
-    const user = await User.findById(submission.user_id);
-    if (user) {
-      const approvedTier = tier || submission.tier || 'basic';
-      user.identity_tier = approvedTier;
-      user.verified = true;
-      user.verification_status = 'verified';
-      if (user.verification_badges) user.verification_badges.identity_verified = true;
-      await user.save();
-    }
-
-    await AuditService.record({
-      adminId,
-      action: 'verification.approved',
-      entityType: 'IdentityVerification',
-      entityId: submission._id,
-      description: 'Identity verification approved',
-      changes: { before, after: { status: submission.status } },
-      metadata: { tier: tier || submission.tier, notes },
-      req,
-    });
-
-    return submission.toJSON();
+    return this.decide(submissionId, 'approve', { adminId, notes, tier, req, action: 'verification.approved', said: 'Identity verification approved' });
   }
 
   /**
@@ -132,69 +86,31 @@ class VerificationQueueService {
       err.code = 'REASON_REQUIRED';
       throw err;
     }
-    const submission = await IdentityVerification.findById(submissionId);
-    if (!submission) {
-      const err = new Error('Verification submission not found');
-      err.statusCode = 404;
-      err.code = 'SUBMISSION_NOT_FOUND';
-      throw err;
-    }
-    const before = { status: submission.status };
-    submission.status = 'rejected';
-    submission.reviewer_id = adminId;
-    submission.rejection_reason = reason;
-    submission.reviewed_at = new Date();
-    await submission.save();
-
-    const user = await User.findById(submission.user_id);
-    if (user) {
-      if (user.verification_badges) user.verification_badges.identity_verified = false;
-      user.identity_tier = null;
-      if (user.verification_status === 'pending') user.verification_status = 'rejected';
-      await user.save();
-    }
-
-    await AuditService.record({
-      adminId,
-      action: 'verification.rejected',
-      entityType: 'IdentityVerification',
-      entityId: submission._id,
-      description: `Identity verification rejected: ${reason}`,
-      changes: { before, after: { status: submission.status } },
-      metadata: { reason },
-      req,
-    });
-
-    return submission.toJSON();
+    return this.decide(submissionId, 'reject', { adminId, reason, req, action: 'verification.rejected', said: `Identity verification rejected: ${reason}` });
   }
 
   /**
    * Request more info from the applicant.
    */
   static async requestMoreInfo(submissionId, { adminId, notes, req } = {}) {
-    const submission = await IdentityVerification.findById(submissionId);
-    if (!submission) {
-      const err = new Error('Verification submission not found');
-      err.statusCode = 404;
-      err.code = 'SUBMISSION_NOT_FOUND';
-      throw err;
-    }
-    submission.status = 'needs_more_info';
-    submission.reviewer_id = adminId;
-    submission.review_notes = notes || null;
-    submission.reviewed_at = new Date();
-    await submission.save();
+    return this.decide(submissionId, 'needs_more_info', { adminId, notes, req, action: 'verification.needs_more_info', said: 'Requested more info for identity verification' });
+  }
 
+  /** One set of rules for every decision, plus a line in the staff log. */
+  static async decide(submissionId, decision, { adminId, notes = null, reason = null, tier = null, req, action, said }) {
+    const before = await IdentityVerification.findById(submissionId).select('status').lean();
+    const submission = await VerificationService.reviewIdentity({ submissionId, reviewerId: adminId, decision, notes, rejectionReason: reason, tier });
     await AuditService.record({
       adminId,
-      action: 'verification.needs_more_info',
+      action,
       entityType: 'IdentityVerification',
       entityId: submission._id,
-      description: 'Requested more info for identity verification',
-      metadata: { notes },
+      description: said,
+      changes: { before: { status: before.status }, after: { status: submission.status } },
+      metadata: { notes, reason, tier: submission.tier },
       req,
     });
-    return submission.toJSON();
+    return submission;
   }
 }
 

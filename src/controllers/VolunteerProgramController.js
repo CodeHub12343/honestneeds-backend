@@ -10,7 +10,7 @@
 const VolunteerProgramService = require('../services/VolunteerProgramService');
 
 function isAdmin(req) {
-  return req.user && req.user.role === 'admin';
+  return !!req.user?.roles?.includes('admin');
 }
 
 // ── VO-03: Hour logging ──────────────────────────────────────────
@@ -20,7 +20,7 @@ exports.logHours = async (req, res, next) => {
     if (req.body.hours === undefined || !req.body.activity_date) {
       return res.status(400).json({
         success: false,
-        error: { code: 'VALIDATION_ERROR', message: 'hours and activity_date are required' },
+        error: { code: 'VALIDATION_ERROR', message: 'Enter the hours and the day' },
       });
     }
     const data = await VolunteerProgramService.logHours(req.user.id, req.body);
@@ -33,8 +33,8 @@ exports.logHours = async (req, res, next) => {
 exports.listMyHourLogs = async (req, res, next) => {
   try {
     const data = await VolunteerProgramService.listMyHourLogs(req.user.id, {
-      page: parseInt(req.query.page, 10) || 1,
-      limit: parseInt(req.query.limit, 10) || 20,
+      page: Math.max(1, parseInt(req.query.page, 10) || 1),
+      limit: Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20)),
       status: req.query.status,
     });
     res.status(200).json({ success: true, ...data });
@@ -58,8 +58,8 @@ exports.listLogsForVerification = async (req, res, next) => {
       campaign_id: req.query.campaign_id,
       opportunity_id: req.query.opportunity_id,
       status: req.query.status,
-      page: parseInt(req.query.page, 10) || 1,
-      limit: parseInt(req.query.limit, 10) || 20,
+      page: Math.max(1, parseInt(req.query.page, 10) || 1),
+      limit: Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20)),
     });
     res.status(200).json({ success: true, ...data });
   } catch (error) {
@@ -99,7 +99,7 @@ exports.getLeaderboard = async (req, res, next) => {
     const data = await VolunteerProgramService.getLeaderboard({
       metric: req.query.metric === 'xp' ? 'xp' : 'hours',
       type: req.query.type,
-      limit: parseInt(req.query.limit, 10) || 20,
+      limit: Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20)),
     });
     res.status(200).json({ success: true, metric: req.query.metric === 'xp' ? 'xp' : 'hours', leaderboard: data });
   } catch (error) {
@@ -153,8 +153,8 @@ exports.declineReference = async (req, res, next) => {
 exports.listMyReferences = async (req, res, next) => {
   try {
     const data = await VolunteerProgramService.listMyReferences(req.user.id, {
-      page: parseInt(req.query.page, 10) || 1,
-      limit: parseInt(req.query.limit, 10) || 20,
+      page: Math.max(1, parseInt(req.query.page, 10) || 1),
+      limit: Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20)),
       status: req.query.status,
     });
     res.status(200).json({ success: true, ...data });
@@ -166,8 +166,8 @@ exports.listMyReferences = async (req, res, next) => {
 exports.listReferenceRequests = async (req, res, next) => {
   try {
     const data = await VolunteerProgramService.listReferenceRequests(req.user.id, {
-      page: parseInt(req.query.page, 10) || 1,
-      limit: parseInt(req.query.limit, 10) || 20,
+      page: Math.max(1, parseInt(req.query.page, 10) || 1),
+      limit: Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20)),
       status: req.query.status,
     });
     res.status(200).json({ success: true, ...data });

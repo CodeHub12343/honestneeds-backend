@@ -1,698 +1,457 @@
-const { nanoid } = require('nanoid');
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Prayer = require('../models/Prayer');
 const Campaign = require('../models/Campaign');
+const User = require('../models/User');
 const PrayerAnalytics = require('../models/PrayerAnalytics');
+const AIModerationService = require('./AIModerationService');
+const NotificationDispatcher = require('./NotificationDispatcher');
+const cloudinaryService = require('../utils/cloudinaryService');
 const { logger } = require('../utils/logger');
 const EventBus = require('../events/EventBus');
 
-// Profanity list - in production, use external API
-const PROFANITY_LIST = [
-  'badword1',
-  'badword2',
-  // Add more words as needed or use a profanity library
-];
+const MOST_PER_DAY = 10;
+const PAUSE_MS = 10 * 1000;
+const REPORTS_TO_HOLD = 3;
+const LONGEST_SECONDS = 60;
 
-// Rate limiting store (in production, use Redis)
-const rateLimitStore = new Map();
+class PrayerError extends Error {
+  constructor(message, statusCode = 400, code = 'PRAYER_ERROR') {
+    super(message);
+    this.name = 'PrayerError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+const gone = () => new PrayerError('This prayer is no longer here', 404, 'PRAYER_NOT_FOUND');
+
+/** The app knows a prayer by _id; older links and notices use prayer_id. */
+const byRef = (ref) => {
+  const id = String(ref || '');
+  return { is_deleted: false, ...(mongoose.isObjectIdOrHexString(id) ? { _id: id } : { prayer_id: id }) };
+};
+const same = (a, b) => !!a && !!b && String(a) === String(b);
+const setting = (campaign, key) => campaign.prayer_config?.settings?.[key];
+/** Everything is allowed unless the organizer switched it off. */
+const allows = (campaign, key) => setting(campaign, key) !== false;
+
+const WHY = {
+  profanity_detected: 'Some of the words may break our rules',
+  spam_pattern: 'It looks like spam',
+  inappropriate_content: 'It may be inappropriate',
+  user_reported: 'Several people reported it',
+};
+const REPORTS = { spam: 'spam', profanity: 'bad language', inappropriate: 'inappropriate content', harassment: 'harassment', other: 'something else' };
+
+/**
+ * What a prayer looks like to someone. Who sent an unnamed one is never
+ * included, not even for the organizer.
+ */
+function shape(p, { viewerId = null, owner = false } = {}) {
+  return {
+    _id: String(p._id),
+    prayer_id: p.prayer_id,
+    campaign_id: String(p.campaign_id?._id || p.campaign_id),
+    type: p.type,
+    content: p.content,
+    audio_url: p.audio_url,
+    audio_duration_seconds: p.audio_duration_seconds,
+    video_url: p.video_url,
+    video_thumbnail_url: p.video_thumbnail_url,
+    video_duration_seconds: p.video_duration_seconds,
+    is_anonymous: !!p.is_anonymous,
+    supporter_name: p.is_anonymous || p.supporter_name === 'Anonymous' ? null : p.supporter_name || null,
+    status: p.status,
+    created_at: p.created_at,
+    mine: same(p.supporter_id, viewerId),
+    ...(owner && {
+      visibility: p.visibility,
+      report_count: p.report_count || 0,
+      report_reasons: [...new Set((p.reported_by || []).map((r) => REPORTS[r.reason] || 'something else'))],
+      flag_reason: WHY[p.flagged_reason] || null,
+    }),
+  };
+}
 
 class PrayerService {
+  /** Checks that this prayer can be sent, before anything is uploaded. */
+  static async _check(campaignId, supporterId, data, ipAddress) {
+    const campaign = await Campaign.findOne({ _id: campaignId, is_deleted: { $ne: true } })
+      .select('title creator_id status prayer_config')
+      .lean();
+    if (!campaign) throw new PrayerError('Campaign not found', 404, 'CAMPAIGN_NOT_FOUND');
+    if (!campaign.prayer_config?.enabled || !['active', 'paused', 'completed'].includes(campaign.status)) {
+      throw new PrayerError('This campaign isn’t taking prayers', 409, 'PRAYERS_OFF');
+    }
+
+    const sender =
+      supporterId && (await User.findById(supporterId).select('display_name prayer_blocked prayer_block_until').lean());
+    if (sender?.prayer_blocked && (!sender.prayer_block_until || sender.prayer_block_until > new Date())) {
+      throw new PrayerError('You can’t send prayers right now. Contact support if you think this is a mistake.', 403, 'PRAYER_BLOCKED');
+    }
+
+    const kind = { text: 'written', voice: 'voice', video: 'video' }[data.type];
+    if (kind && !allows(campaign, `allow_${data.type}_prayers`)) {
+      throw new PrayerError(`This campaign isn’t taking ${kind} prayers`, 409, 'KIND_OFF');
+    }
+    if (kind && data.is_anonymous && !allows(campaign, 'anonymous_prayers')) {
+      throw new PrayerError('The organizer asks people to add their name', 400, 'NAME_NEEDED');
+    }
+
+    // Guests are told apart by address, members by account.
+    const who = supporterId ? { supporter_id: supporterId } : { supporter_id: null, ip_address: ipAddress };
+    const recent = await Prayer.find({ campaign_id: campaign._id, ...who, created_at: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } })
+      .select('created_at')
+      .lean();
+    if (recent.length >= MOST_PER_DAY) {
+      throw new PrayerError(`You can send ${MOST_PER_DAY} prayers a day to a campaign. Come back tomorrow`, 429, 'DAILY_LIMIT');
+    }
+    if (recent.some((p) => Date.now() - new Date(p.created_at).getTime() < PAUSE_MS)) {
+      throw new PrayerError('You’ve just sent a prayer. Wait a few seconds, then send another', 429, 'TOO_SOON');
+    }
+    return { campaign, sender };
+  }
+
   /**
-   * Create a new prayer
-   * @param {string} campaignId - Campaign ID
-   * @param {string} supporterId - Supporter ID (can be null for anonymous)
-   * @param {object} prayerData - Prayer data { type, content, audio_url, video_url, is_anonymous }
-   * @param {string} ipAddress - IP address for spam detection
-   * @param {object} userAgent - User agent for spam detection
-   * @returns {Promise<object>} Created prayer
+   * @param {Object} data type, content, is_anonymous, supporter_name
+   * @param {Function} [upload] saves the recording and returns where it is
    */
-  static async createPrayer(campaignId, supporterId, prayerData, ipAddress, userAgent = '') {
+  static async createPrayer(campaignId, supporterId, data, ipAddress, userAgent = '', upload = null) {
+    const { campaign, sender } = await this._check(campaignId, supporterId, data, ipAddress);
+
+    // A quiet prayer never carries a name.
+    const anonymous = data.type === 'tap' || !!data.is_anonymous;
+    const name = anonymous ? null : (data.supporter_name || sender?.display_name || '').trim().slice(0, 100) || null;
+
+    let flaggedReason = null;
+    const words = [data.type === 'text' && data.content, name].filter(Boolean).join('\n');
+    if (words) {
+      const verdict = await AIModerationService.moderateText({ content: words, targetType: 'prayer', userId: supporterId, persist: false }).catch(() => null);
+      if (verdict?.decision === 'blocked') {
+        throw new PrayerError('This goes against our community rules, so it wasn’t sent. Change the wording and try again.', 422, 'PRAYER_REFUSED');
+      }
+      if (verdict?.decision === 'flagged') flaggedReason = 'profanity_detected';
+      else if (data.type === 'text' && this.isSpam(data.content)) flaggedReason = 'spam_pattern';
+    }
+
+    // A quiet prayer has nothing in it to check.
+    const waits = data.type !== 'tap' && setting(campaign, 'require_approval') === true;
+    const status = flaggedReason ? 'flagged' : waits ? 'submitted' : 'approved';
+    const media = upload ? await upload() : {};
+
+    let prayer;
     try {
-      logger.info(`🙏 Creating prayer for campaign ${campaignId}`);
-
-      // 1. Verify campaign exists and prayer feature enabled
-      const campaign = await Campaign.findById(campaignId).lean();
-      if (!campaign) {
-        throw new Error('Campaign not found');
-      }
-
-      if (!campaign.prayer_config?.enabled) {
-        throw new Error('Prayer support not enabled for this campaign');
-      }
-
-      // 2. Check setting permissions based on prayer type
-      const { type } = prayerData;
-      const prayerSettings = campaign.prayer_config.settings;
-
-      if (type === 'text' && !prayerSettings.allow_text_prayers) {
-        throw new Error('Text prayers are not allowed for this campaign');
-      }
-      if (type === 'voice' && !prayerSettings.allow_voice_prayers) {
-        throw new Error('Voice prayers are not allowed for this campaign');
-      }
-      if (type === 'video' && !prayerSettings.allow_video_prayers) {
-        throw new Error('Video prayers are not allowed for this campaign');
-      }
-
-      // 3. Check spam/rate limit (max 10 prayers per user per day per campaign)
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-
-      const prayersToday = await Prayer.countDocuments({
-        campaign_id: campaignId,
-        supporter_id: supporterId,
-        created_at: { $gte: today },
-        is_deleted: false,
-      });
-
-      if (prayersToday >= 10) {
-        throw new Error('Rate limit: Maximum 10 prayers per day per campaign');
-      }
-
-      // 4. Check for duplicate submission (same user/IP within 10 seconds)
-      const recentPrayer = await Prayer.findOne({
-        campaign_id: campaignId,
-        $or: [
-          { supporter_id: supporterId },
-          { ip_address: ipAddress },
-        ],
-        created_at: { $gte: new Date(Date.now() - 10000) },
-        is_deleted: false,
-      });
-
-      if (recentPrayer) {
-        throw new Error('Please wait before submitting another prayer');
-      }
-
-      // 5. Validate and potentially flag prayer content
-      let flaggedReason = null;
-
-      if (prayerData.type === 'text') {
-        if (!prayerData.content || prayerData.content.trim().length === 0) {
-          throw new Error('Prayer content cannot be empty');
-        }
-        if (prayerData.content.length > 1000) {
-          throw new Error('Prayer content exceeds maximum 1000 characters');
-        }
-
-        // Check for profanity
-        if (this.checkProfanity(prayerData.content)) {
-          flaggedReason = 'profanity_detected';
-          logger.warn(`⚠️ Profanity detected in prayer for campaign ${campaignId}`);
-        }
-
-        // Check for spam patterns
-        if (this.isSpam(prayerData.content)) {
-          flaggedReason = 'spam_pattern';
-          logger.warn(`⚠️ Spam pattern detected in prayer for campaign ${campaignId}`);
-        }
-      }
-
-      // 6. Determine visibility based on settings
-      let visibility = 'private';
-      if (prayerSettings.prayers_public && prayerData.type === 'tap') {
-        // Taps are always public
-        visibility = 'public';
-      } else if (prayerSettings.prayers_public && !prayerSettings.require_approval) {
-        // Auto-public if no approval needed
-        visibility = 'public';
-      }
-
-      // 7. Determine status based on approval setting and flags
-      let status = 'submitted';
-      if (flaggedReason && !prayerSettings.require_approval) {
-        status = 'flagged';
-      } else if (!prayerSettings.require_approval && !flaggedReason) {
-        status = 'approved';
-      }
-
-      // 8. Create prayer document
-      const prayer = new Prayer({
-        prayer_id: `prayer_${nanoid(12)}`,
-        campaign_id: new mongoose.Types.ObjectId(campaignId),
-        supporter_id: supporterId ? new mongoose.Types.ObjectId(supporterId) : null,
-        type: prayerData.type,
-        content: prayerData.content || undefined,
-        audio_url: prayerData.audio_url,
-        audio_duration_seconds: prayerData.audio_duration_seconds,
-        video_url: prayerData.video_url,
-        video_thumbnail_url: prayerData.video_thumbnail_url,
-        video_duration_seconds: prayerData.video_duration_seconds,
-        is_anonymous: prayerData.is_anonymous || false,
-        visibility,
+      prayer = await Prayer.create({
+        prayer_id: `prayer_${crypto.randomBytes(9).toString('base64url')}`,
+        campaign_id: campaign._id,
+        supporter_id: supporterId || null,
+        type: data.type,
+        content: data.type === 'text' ? data.content : undefined,
+        ...media,
+        is_anonymous: anonymous,
+        visibility: status !== 'approved' ? 'private' : allows(campaign, 'prayers_public') ? 'public' : 'creator_only',
         status,
+        approved_at: status === 'approved' ? new Date() : undefined,
         flagged_reason: flaggedReason,
         ip_address: ipAddress,
         user_agent: userAgent,
         creator_id: campaign.creator_id,
         campaign_title: campaign.title,
-        supporter_name: prayerData.is_anonymous ? null : 'Anonymous',
+        supporter_name: name || undefined,
       });
-
-      await prayer.save();
-      logger.info(`✅ Prayer created: ${prayer.prayer_id}`);
-
-      // 9. Update campaign metrics (denormalized for performance)
-      await Campaign.updateOne(
-        { _id: campaignId },
-        {
-          $inc: { 'prayer_metrics.total_prayers': 1 },
-          $addToSet: { 'prayer_metrics.unique_supporters_prayed': supporterId },
-          $set: { 'prayer_metrics.updated_at': new Date() },
-        }
-      );
-
-      // 10. Update daily analytics
-      await this.incrementDailyAnalytics(campaignId, prayerData.type);
-
-      // 11. Emit event for notifications and webhooks
-      EventBus.emit('prayer:created', {
-        prayer_id: prayer.prayer_id,
-        campaign_id: campaignId,
-        creator_id: campaign.creator_id,
-        supporter_id: supporterId,
-        type: prayerData.type,
-        status,
-        flagged: !!flaggedReason,
-      });
-
-      return prayer.toObject();
     } catch (error) {
-      logger.error(`❌ PrayerService.createPrayer error: ${error.message}`);
+      if (media.cloudinary_public_id) await cloudinaryService.deleteMedia(media.cloudinary_public_id).catch(() => {});
       throw error;
     }
+
+    if (supporterId) {
+      await Campaign.updateOne({ _id: campaign._id }, { $addToSet: { 'prayer_metrics.unique_supporters_prayed': supporterId } });
+    }
+    const total = await this._recount(campaign._id);
+    this.incrementDailyAnalytics(campaign._id, data.type);
+
+    EventBus.emit('prayer:created', {
+      prayer_id: prayer.prayer_id,
+      campaign_id: String(campaign._id),
+      campaign_title: campaign.title,
+      creator_id: campaign.creator_id,
+      supporter_id: supporterId,
+      actor_name: name,
+      type: data.type,
+      status,
+      flagged: !!flaggedReason,
+    });
+    if (total === campaign.prayer_config.prayer_goal) {
+      NotificationDispatcher.notify({
+        userId: campaign.creator_id,
+        type: 'prayer_milestone',
+        data: { campaign_id: String(campaign._id), campaign_title: campaign.title, milestone: total },
+      });
+    }
+    return shape(prayer, { viewerId: supporterId });
   }
 
-  /**
-   * Approve a prayer for public display
-   * @param {string} prayerId - Prayer ID
-   * @param {string} userId - User ID (must be campaign creator)
-   * @returns {Promise<object>} Updated prayer
-   */
-  static async approvePrayer(prayerId, userId) {
-    try {
-      logger.info(`✅ Approving prayer ${prayerId}`);
+  /** The totals are counted from the prayers themselves, so they can't drift. */
+  static async _recount(campaignId) {
+    const counted = { campaign_id: campaignId, is_deleted: false, status: { $ne: 'rejected' } };
+    const [total, open] = await Promise.all([
+      Prayer.countDocuments(counted),
+      Prayer.countDocuments({ ...counted, status: 'approved', visibility: 'public' }),
+    ]);
+    await Campaign.updateOne(
+      { _id: campaignId },
+      { $set: { 'prayer_metrics.total_prayers': total, 'prayer_metrics.public_prayers_count': open, 'prayer_metrics.updated_at': new Date() } }
+    );
+    return total;
+  }
 
-      const prayer = await Prayer.findOne({ prayer_id: prayerId });
-      if (!prayer) {
-        throw new Error('Prayer not found');
-      }
+  /** Finds a prayer this person may decide about: its organizer, or staff. */
+  static async _toDecide(ref, userId) {
+    const prayer = await Prayer.findOne(byRef(ref)).lean();
+    if (!prayer) throw gone();
+    const [campaign, admin] = await Promise.all([
+      Campaign.findById(prayer.campaign_id).select('creator_id title prayer_config').lean(),
+      this.isUserAdmin(userId),
+    ]);
+    if (!campaign) throw gone();
+    if (!admin && !same(campaign.creator_id, userId)) {
+      throw new PrayerError('Only the organizer can do that', 403, 'NOT_YOURS');
+    }
+    return { prayer, campaign, admin };
+  }
 
-      // Verify user is campaign creator or admin
-      const campaign = await Campaign.findById(prayer.campaign_id).lean();
-      const isCreator = campaign.creator_id.toString() === userId;
-      const isAdmin = await this.isUserAdmin(userId); // Implement based on your auth system
-
-      if (!isCreator && !isAdmin) {
-        throw new Error('Unauthorized to approve this prayer');
-      }
-
-      // Update prayer
-      prayer.status = 'approved';
-      prayer.approved_at = new Date();
-      prayer.flagged_reason = null;
-
-      // Set visibility based on campaign setting
-      if (campaign.prayer_config.settings.prayers_public) {
-        prayer.visibility = 'public';
-      } else {
-        prayer.visibility = 'creator_only';
-      }
-
-      await prayer.save();
-      logger.info(`✅ Prayer approved: ${prayerId}`);
-
-      // Emit event
+  static async approvePrayer(ref, userId) {
+    const { prayer, campaign, admin } = await this._toDecide(ref, userId);
+    if (!admin && prayer.status === 'rejected' && prayer.rejected_by && !same(prayer.rejected_by, userId)) {
+      throw new PrayerError('Our team hid this prayer, so it can’t be shown', 403, 'HIDDEN_BY_STAFF');
+    }
+    const now = await Prayer.findOneAndUpdate(
+      { _id: prayer._id, is_deleted: false },
+      {
+        $set: {
+          status: 'approved',
+          approved_at: new Date(),
+          approved_by: userId,
+          visibility: allows(campaign, 'prayers_public') ? 'public' : 'creator_only',
+          flagged_reason: null,
+          // Someone has looked at the reports, so they're settled.
+          report_count: 0,
+          rejected_by: null,
+          rejection_reason: null,
+          updated_at: new Date(),
+        },
+      },
+      { new: true }
+    ).lean();
+    if (!now) throw gone();
+    await this._recount(campaign._id);
+    if (prayer.status !== 'approved') {
       EventBus.emit('prayer:approved', {
-        prayer_id: prayerId,
-        campaign_id: campaign._id,
+        prayer_id: prayer.prayer_id,
+        campaign_id: String(campaign._id),
+        campaign_title: campaign.title,
         creator_id: campaign.creator_id,
+        supporter_id: prayer.supporter_id,
+        shown: now.visibility === 'public',
       });
-
-      return prayer.toObject();
-    } catch (error) {
-      logger.error(`❌ PrayerService.approvePrayer error: ${error.message}`);
-      throw error;
     }
+    return shape(now, { viewerId: userId, owner: true });
   }
 
-  /**
-   * Reject a prayer
-   * @param {string} prayerId - Prayer ID
-   * @param {string} userId - User ID (must be campaign creator)
-   * @param {string} reason - Reason for rejection
-   * @returns {Promise<object>} Updated prayer
-   */
-  static async rejectPrayer(prayerId, userId, reason = '') {
-    try {
-      logger.info(`❌ Rejecting prayer ${prayerId}`);
-
-      const prayer = await Prayer.findOne({ prayer_id: prayerId });
-      if (!prayer) {
-        throw new Error('Prayer not found');
-      }
-
-      // Verify user is campaign creator
-      const campaign = await Campaign.findById(prayer.campaign_id).lean();
-      if (campaign.creator_id.toString() !== userId) {
-        throw new Error('Unauthorized to reject this prayer');
-      }
-
-      // Update prayer
-      prayer.status = 'rejected';
-      prayer.rejected_at = new Date();
-      prayer.visibility = 'private';
-      await prayer.save();
-
-      logger.info(`❌ Prayer rejected: ${prayerId}`);
-
-      // Emit event
-      EventBus.emit('prayer:rejected', {
-        prayer_id: prayerId,
-        campaign_id: campaign._id,
-        creator_id: campaign.creator_id,
-        reason,
-      });
-
-      return prayer.toObject();
-    } catch (error) {
-      logger.error(`❌ PrayerService.rejectPrayer error: ${error.message}`);
-      throw error;
-    }
+  static async rejectPrayer(ref, userId, reason = '') {
+    const { prayer, campaign } = await this._toDecide(ref, userId);
+    const words = typeof reason === 'string' ? reason.trim().slice(0, 500) : '';
+    const now = await Prayer.findOneAndUpdate(
+      { _id: prayer._id, is_deleted: false, status: { $ne: 'rejected' } },
+      {
+        $set: {
+          status: 'rejected',
+          visibility: 'private',
+          rejected_at: new Date(),
+          rejected_by: userId,
+          rejection_reason: words || null,
+          updated_at: new Date(),
+        },
+      },
+      { new: true }
+    ).lean();
+    if (!now) return shape(prayer, { viewerId: userId, owner: true });
+    await this._recount(campaign._id);
+    EventBus.emit('prayer:rejected', {
+      prayer_id: prayer.prayer_id,
+      campaign_id: String(campaign._id),
+      campaign_title: campaign.title,
+      creator_id: campaign.creator_id,
+      supporter_id: prayer.supporter_id,
+      reason: words || undefined,
+    });
+    return shape(now, { viewerId: userId, owner: true });
   }
 
-  /**
-   * Report a prayer for moderation
-   * @param {string} prayerId - Prayer ID
-   * @param {string} reporterUserId - Reporter user ID (can be null for anonymous)
-   * @param {string} reason - Reason for report
-   * @param {string} details - Additional details
-   * @returns {Promise<object>} Updated prayer
-   */
-  static async reportPrayer(prayerId, reporterUserId, reason, details = '') {
-    try {
-      logger.info(`🚩 Prayer reported: ${prayerId}`);
+  static async reportPrayer(ref, reporterId, reason) {
+    const prayer = await Prayer.findOne({ ...byRef(ref), status: { $ne: 'rejected' } }).lean();
+    if (!prayer) throw gone();
+    if (same(prayer.supporter_id, reporterId)) throw new PrayerError('This is your own prayer. You can take it back instead', 400, 'OWN_PRAYER');
+    const now = await Prayer.findOneAndUpdate(
+      { _id: prayer._id, 'reported_by.user_id': { $ne: new mongoose.Types.ObjectId(String(reporterId)) } },
+      { $push: { reported_by: { user_id: reporterId, reason, reported_at: new Date() } }, $inc: { report_count: 1 } },
+      { new: true }
+    ).lean();
+    if (!now) throw new PrayerError('You’ve already reported this prayer', 409, 'ALREADY_REPORTED');
 
-      const prayer = await Prayer.findOne({ prayer_id: prayerId });
-      if (!prayer) {
-        throw new Error('Prayer not found');
-      }
-
-      // Prevent duplicate reports from same user
-      const existingReport = prayer.reported_by.find(
-        report => report.user_id?.toString() === reporterUserId
+    // Enough reports take it off the page until someone has looked.
+    if (now.report_count >= REPORTS_TO_HOLD) {
+      const held = await Prayer.updateOne(
+        { _id: prayer._id, status: { $in: ['approved', 'submitted'] } },
+        { $set: { status: 'flagged', flagged_reason: 'user_reported', flagged_at: new Date(), visibility: 'private' } }
       );
-
-      if (existingReport) {
-        throw new Error('You have already reported this prayer');
+      if (held.modifiedCount) {
+        await this._recount(prayer.campaign_id);
+        NotificationDispatcher.notify({
+          userId: prayer.creator_id,
+          type: 'prayer_flagged',
+          data: { campaign_id: String(prayer.campaign_id), campaign_title: prayer.campaign_title, prayer_id: prayer.prayer_id },
+        });
       }
-
-      // Add report
-      prayer.reported_by.push({
-        user_id: reporterUserId ? new mongoose.Types.ObjectId(reporterUserId) : null,
-        reason,
-        reported_at: new Date(),
-      });
-      prayer.report_count += 1;
-
-      // Auto-flag if 3+ reports
-      if (prayer.report_count >= 3 && prayer.status !== 'flagged') {
-        prayer.status = 'flagged';
-        prayer.flagged_reason = 'user_reported';
-      }
-
-      // Auto-hide from public if 5+ reports
-      if (prayer.report_count >= 5 && prayer.visibility !== 'private') {
-        prayer.visibility = 'private';
-      }
-
-      await prayer.save();
-      logger.info(`🚩 Prayer flagged for review: ${prayerId} (${prayer.report_count} reports)`);
-
-      // Emit event for admin dashboard
-      EventBus.emit('prayer:reported', {
-        prayer_id: prayerId,
-        report_count: prayer.report_count,
-        reason,
-        auto_flagged: prayer.report_count >= 3,
-      });
-
-      return prayer.toObject();
-    } catch (error) {
-      logger.error(`❌ PrayerService.reportPrayer error: ${error.message}`);
-      throw error;
     }
+    return { reported: true };
   }
 
-  /**
-   * Soft delete a prayer (GDPR compliant)
-   * @param {string} prayerId - Prayer ID
-   * @param {string} userId - User ID (must be prayer creator or campaign creator)
-   * @param {string} reason - Reason for deletion
-   * @returns {Promise<object>} Updated prayer
-   */
-  static async softDeletePrayer(prayerId, userId, reason = 'user_requested') {
-    try {
-      logger.info(`🗑️ Soft deleting prayer: ${prayerId}`);
-
-      const prayer = await Prayer.findOne({ prayer_id: prayerId });
-      if (!prayer) {
-        throw new Error('Prayer not found');
-      }
-
-      // Check authorization
-      const isSupporter = prayer.supporter_id?.toString() === userId;
-      const campaign = await Campaign.findById(prayer.campaign_id).lean();
-      const isCreator = campaign.creator_id.toString() === userId;
-
-      if (!isSupporter && !isCreator) {
-        throw new Error('Unauthorized to delete this prayer');
-      }
-
-      // Soft delete
-      prayer.is_deleted = true;
-      prayer.content = undefined; // Remove sensitive content
-      prayer.audio_url = undefined;
-      prayer.video_url = undefined;
-      prayer.supporter_id = undefined;
-      await prayer.save();
-
-      logger.info(`✅ Prayer deleted: ${prayerId}`);
-
-      // Emit event
-      EventBus.emit('prayer:deleted', {
-        prayer_id: prayerId,
-        campaign_id: campaign._id,
-        reason,
-      });
-
-      return prayer.toObject();
-    } catch (error) {
-      logger.error(`❌ PrayerService.softDeletePrayer error: ${error.message}`);
-      throw error;
+  /** Whoever sent it can take it back. The organizer and staff can remove it. */
+  static async softDeletePrayer(ref, userId) {
+    const prayer = await Prayer.findOne(byRef(ref)).lean();
+    if (!prayer) throw gone();
+    if (!same(prayer.supporter_id, userId) && !same(prayer.creator_id, userId) && !(await this.isUserAdmin(userId))) {
+      throw new PrayerError('You can only take back your own prayers', 403, 'NOT_YOURS');
     }
+    const done = await Prayer.updateOne(
+      { _id: prayer._id, is_deleted: false },
+      {
+        $set: { is_deleted: true, updated_at: new Date() },
+        $unset: { content: 1, audio_url: 1, video_url: 1, video_thumbnail_url: 1, supporter_name: 1, cloudinary_public_id: 1 },
+      }
+    );
+    if (!done.modifiedCount) throw gone();
+    if (prayer.cloudinary_public_id) {
+      cloudinaryService.deleteMedia(prayer.cloudinary_public_id).catch((error) => logger.warn(`Prayer recording not removed: ${error.message}`));
+    }
+    await this._recount(prayer.campaign_id);
+    EventBus.emit('prayer:deleted', { prayer_id: prayer.prayer_id, campaign_id: String(prayer.campaign_id) });
+    return { deleted: true };
   }
 
-  /**
-   * Get campaign prayer metrics
-   * @param {string} campaignId - Campaign ID
-   * @returns {Promise<object>} Prayer metrics
-   */
-  static async getCampaignPrayerMetrics(campaignId) {
-    try {
-      logger.info(`📊 Getting prayer metrics for campaign ${campaignId}`);
+  static async getCampaignPrayerMetrics(campaignId, viewerId = null) {
+    const campaign = await Campaign.findById(campaignId).select('creator_id prayer_config prayer_metrics.unique_supporters_prayed').lean();
+    if (!campaign) throw new PrayerError('Campaign not found', 404, 'CAMPAIGN_NOT_FOUND');
+    const owner = same(campaign.creator_id, viewerId);
+    const goal = campaign.prayer_config?.prayer_goal || 100;
+    const on = !!campaign.prayer_config?.enabled;
+    if (!owner && !allows(campaign, 'show_prayer_count')) {
+      return { count_hidden: true, prayer_goal: goal, prayer_config_enabled: on };
+    }
 
-      const campaign = await Campaign.findById(campaignId).lean();
-      if (!campaign) {
-        throw new Error('Campaign not found');
-      }
-
-      // Use UTC midnight for today's date
-      const today = new Date();
-      const utcMidnight = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), 0, 0, 0, 0));
-
-      // Count prayers by type
-      const typeBreakdown = await Prayer.countByType(campaignId);
-
-      const breakdown = {
-        tap: 0,
-        text: 0,
-        voice: 0,
-        video: 0,
-      };
-
-      typeBreakdown.forEach(item => {
-        breakdown[item._id] = item.count;
-      });
-
-      // Count prayers today (using UTC midnight)
-      const prayersToday = await Prayer.countDocuments({
-        campaign_id: campaignId,
-        created_at: { $gte: utcMidnight },
-        is_deleted: false,
-      });
-
-      // Get daily trend
-      const dailyTrend = await PrayerAnalytics.getDailyTrend(campaignId, 30);
-
-      // Get denormalized total from campaign
-      let totalPrayers = campaign.prayer_metrics?.total_prayers || 0;
-      
-      // Sync fallback: if denormalized count seems wrong, recalculate from Prayer collection
-      // This handles campaigns created before prayer_metrics schema was added
-      const actualPrayerCount = await Prayer.countDocuments({
-        campaign_id: campaignId,
-        is_deleted: false,
-      });
-      
-      if (actualPrayerCount > totalPrayers) {
-        totalPrayers = actualPrayerCount;
-        logger.info(`🔄 Synced prayer count: denormalized=${campaign.prayer_metrics?.total_prayers} actual=${actualPrayerCount}`);
-      }
-      
-      const prayerGoal = campaign.prayer_config?.prayer_goal || 100;
-
-      return {
-        total_prayers: totalPrayers,
-        prayers_today: prayersToday,
-        prayer_goal: prayerGoal,
-        progress_percentage: Math.min(Math.round((totalPrayers / prayerGoal) * 100), 100),
-        breakdown_by_type: breakdown,
-        daily_trend: dailyTrend?.map(day => {
-          // Ensure proper date formatting - the date is stored as UTC midnight
-          // Format as YYYY-MM-DD by calculating the date components
-          const dateObj = new Date(day.date);
-          const year = dateObj.getUTCFullYear();
-          const month = String(dateObj.getUTCMonth() + 1).padStart(2, '0');
-          const date = String(dateObj.getUTCDate()).padStart(2, '0');
-          const formattedDate = `${year}-${month}-${date}`;
-          
-          return {
-            date: formattedDate,
-            count: day.prayers_submitted_today || 0,
-          };
-        }) || [],
+    const day = new Date();
+    day.setUTCHours(0, 0, 0, 0);
+    const [counts, trend] = await Promise.all([
+      Prayer.aggregate([
+        { $match: { campaign_id: campaign._id, is_deleted: false, status: { $ne: 'rejected' } } },
+        { $group: { _id: '$type', count: { $sum: 1 }, today: { $sum: { $cond: [{ $gte: ['$created_at', day] }, 1, 0] } } } },
+      ]),
+      owner ? PrayerAnalytics.getDailyTrend(campaign._id, 30) : [],
+    ]);
+    const breakdown = { tap: 0, text: 0, voice: 0, video: 0 };
+    let total = 0;
+    let today = 0;
+    for (const row of counts) {
+      breakdown[row._id] = row.count;
+      total += row.count;
+      today += row.today;
+    }
+    return {
+      total_prayers: total,
+      prayers_today: today,
+      prayer_goal: goal,
+      progress_percentage: Math.min(Math.round((total / goal) * 100), 100),
+      breakdown,
+      prayer_config_enabled: on,
+      ...(owner && {
         unique_supporters: campaign.prayer_metrics?.unique_supporters_prayed?.length || 0,
-        prayer_config_enabled: campaign.prayer_config?.enabled || false,
-      };
-    } catch (error) {
-      logger.error(`❌ PrayerService.getCampaignPrayerMetrics error: ${error.message}`);
-      throw error;
-    }
+        daily_trend: (trend || []).map((d) => ({ date: new Date(d.date).toISOString().slice(0, 10), count: d.prayers_submitted_today || 0 })),
+      }),
+    };
   }
 
-  /**
-   * Get campaign prayers (public)
-   * @param {string} campaignId - Campaign ID
-   * @param {object} options - { limit, offset, includePrivate }
-   * @returns {Promise<{prayers: array, total: number}>}
-   */
-  static async getCampaignPrayers(campaignId, options = {}) {
-    try {
-      const { limit = 20, offset = 0, includePrivate = false } = options;
-
-      const query = {
-        campaign_id: new mongoose.Types.ObjectId(campaignId),
-        is_deleted: false,
-      };
-
-      if (!includePrivate) {
-        query.status = 'approved';
-        query.visibility = 'public';
-      }
-
-      const prayers = await Prayer.find(query)
-        .sort({ created_at: -1 })
-        .skip(offset)
-        .limit(limit)
-        .select('-ip_address -user_agent -reported_by') // Remove PII
-        .lean();
-
-      const total = await Prayer.countDocuments(query);
-
-      return {
-        prayers: prayers.map(p => ({
-          ...p,
-          supporter_name: p.is_anonymous ? 'Anonymous' : p.supporter_name || 'Anonymous',
-        })),
-        total,
-        limit,
-        offset,
-      };
-    } catch (error) {
-      logger.error(`❌ PrayerService.getCampaignPrayers error: ${error.message}`);
-      throw error;
-    }
+  /** Prayers on the campaign page. The organizer also sees ones kept between them and the sender. */
+  static async getCampaignPrayers(campaignId, { limit = 20, offset = 0, viewerId = null, owner = false } = {}) {
+    const query = { campaign_id: new mongoose.Types.ObjectId(String(campaignId)), is_deleted: false, status: 'approved' };
+    if (!owner) query.visibility = 'public';
+    const [prayers, total] = await Promise.all([
+      Prayer.find(query).sort({ created_at: -1, _id: -1 }).skip(offset).limit(limit).lean(),
+      Prayer.countDocuments(query),
+    ]);
+    return { prayers: prayers.map((p) => shape(p, { viewerId, owner })), total, limit, offset };
   }
 
-  /**
-   * Get moderation queue for creator
-   * @param {string} campaignId - Campaign ID
-   * @param {string} userId - User ID (must be campaign creator)
-   * @param {object} options - { limit, offset, status }
-   * @returns {Promise<{prayers: array, total: number}>}
-   */
-  static async getCreatorModerationQueue(campaignId, userId, options = {}) {
-    try {
-      logger.info(`📋 Getting moderation queue for campaign ${campaignId}`);
-
-      const campaign = await Campaign.findById(campaignId).lean();
-      if (!campaign) throw new Error('Campaign not found');
-
-      if (campaign.creator_id.toString() !== userId) {
-        throw new Error('Unauthorized');
-      }
-
-      const { limit = 20, offset = 0, status = 'submitted' } = options;
-
-      const query = {
-        campaign_id: new mongoose.Types.ObjectId(campaignId),
-        status,
-        is_deleted: false,
-      };
-
-      const prayers = await Prayer.find(query)
-        .sort({ created_at: -1, report_count: -1 })
-        .skip(offset)
-        .limit(limit)
-        .select('-ip_address -user_agent')
-        .lean();
-
-      const total = await Prayer.countDocuments(query);
-
-      return {
-        prayers,
-        total,
-        limit,
-        offset,
-      };
-    } catch (error) {
-      logger.error(`❌ PrayerService.getCreatorModerationQueue error: ${error.message}`);
-      throw error;
-    }
+  /** Every prayer someone has sent, from any device. */
+  static async listMine(userId, { limit = 20, offset = 0 } = {}) {
+    const query = { supporter_id: userId, is_deleted: false };
+    const [prayers, total] = await Promise.all([
+      Prayer.find(query).sort({ created_at: -1, _id: -1 }).skip(offset).limit(limit).populate('campaign_id', 'title').lean(),
+      Prayer.countDocuments(query),
+    ]);
+    return {
+      prayers: prayers.map((p) => ({ ...shape(p, { viewerId: userId }), campaign_title: p.campaign_id?.title || p.campaign_title || null })),
+      total,
+      limit,
+      offset,
+    };
   }
 
-  /**
-   * Get admin moderation queue (global)
-   * @param {object} options - { limit, offset, status }
-   * @returns {Promise<{prayers: array, total: number}>}
-   */
-  static async getAdminModerationQueue(options = {}) {
-    try {
-      logger.info(`📋 Getting global moderation queue`);
-
-      const { limit = 20, offset = 0, status = 'flagged' } = options;
-
-      const query = {
-        is_deleted: false,
-      };
-
-      if (status !== 'all') {
-        query.status = status;
-      }
-
-      const prayers = await Prayer.getModerationQueue({
-        limit,
-        offset,
-        status: status === 'all' ? undefined : status,
-      });
-
-      const total = await Prayer.countDocuments(query);
-
-      return {
-        prayers,
-        total,
-        limit,
-        offset,
-      };
-    } catch (error) {
-      logger.error(`❌ PrayerService.getAdminModerationQueue error: ${error.message}`);
-      throw error;
-    }
+  /** What needs the organizer: new prayers, held-back ones, and ones people reported. */
+  static async getCreatorModerationQueue(campaignId, userId) {
+    const campaign = await Campaign.findById(campaignId).select('creator_id').lean();
+    if (!campaign) throw new PrayerError('Campaign not found', 404, 'CAMPAIGN_NOT_FOUND');
+    if (!same(campaign.creator_id, userId)) throw new PrayerError('Only the organizer can see this', 403, 'NOT_YOURS');
+    const base = { campaign_id: campaign._id, is_deleted: false };
+    const list = async (query) => (await Prayer.find({ ...base, ...query }).sort({ created_at: -1 }).limit(100).lean()).map((p) => shape(p, { owner: true }));
+    const [pending, flagged, reported] = await Promise.all([
+      list({ status: 'submitted' }),
+      list({ status: 'flagged' }),
+      list({ status: 'approved', report_count: { $gt: 0 } }),
+    ]);
+    return { pending, flagged, reported, total: pending.length + flagged.length + reported.length };
   }
 
-  /**
-   * Check if text contains profanity
-   * @param {string} text - Text to check
-   * @returns {boolean}
-   */
-  static checkProfanity(text) {
-    if (!text) return false;
-
-    const lowerText = text.toLowerCase();
-    return PROFANITY_LIST.some(word => lowerText.includes(word));
-
-    // In production, use external API like:
-    // return await ProfanityService.check(text);
+  static async getAdminModerationQueue({ limit = 20, offset = 0, status = 'flagged' } = {}) {
+    const query = { is_deleted: false, ...(status !== 'all' && { status: String(status) }) };
+    const [prayers, total] = await Promise.all([Prayer.getModerationQueue({ limit, offset, status }), Prayer.countDocuments(query)]);
+    return { prayers, total, limit, offset };
   }
 
-  /**
-   * Check if text is spam
-   * @param {string} text - Text to check
-   * @returns {boolean}
-   */
+  /** Links, long runs of one character, or shouting. */
   static isSpam(text) {
     if (!text) return false;
-
-    // Check for excessive URLs
-    const urlCount = (text.match(/https?:\/\//g) || []).length;
-    if (urlCount > 2) return true;
-
-    // Check for repeated characters
+    if ((text.match(/https?:\/\//g) || []).length > 2) return true;
     if (/(.)\1{9,}/.test(text)) return true;
-
-    // Check for excessive caps
-    const capsCount = (text.match(/[A-Z]/g) || []).length;
-    if (capsCount / text.length > 0.5 && text.length > 10) return true;
-
-    return false;
+    const letters = text.match(/\p{L}/gu) || [];
+    return letters.length > 20 && letters.filter((c) => c !== c.toLowerCase()).length / letters.length > 0.7;
   }
 
-  /**
-   * Increment daily analytics
-   * @param {string} campaignId - Campaign ID
-   * @param {string} prayerType - Prayer type
-   * @private
-   */
-  static async incrementDailyAnalytics(campaignId, prayerType) {
+  static async incrementDailyAnalytics(campaignId, type) {
     try {
-      const analytics = await PrayerAnalytics.getOrCreateForToday(campaignId);
-
-      const updateData = {
-        $inc: { prayers_submitted_today: 1 },
-      };
-
-      // Increment type-specific counter
-      if (prayerType === 'tap') updateData.$inc.tap_prayers_today = 1;
-      else if (prayerType === 'text') updateData.$inc.text_prayers_today = 1;
-      else if (prayerType === 'voice') updateData.$inc.voice_prayers_today = 1;
-      else if (prayerType === 'video') updateData.$inc.video_prayers_today = 1;
-
-      await PrayerAnalytics.updateOne(
-        { _id: analytics._id },
-        updateData
-      );
+      const day = await PrayerAnalytics.getOrCreateForToday(campaignId);
+      await PrayerAnalytics.updateOne({ _id: day._id }, { $inc: { prayers_submitted_today: 1, [`${type}_prayers_today`]: 1 } });
     } catch (error) {
-      logger.error(`⚠️ Error incrementing daily analytics: ${error.message}`);
-      // Don't throw - this is not critical
+      logger.warn(`Prayer figures for the day not updated: ${error.message}`);
     }
   }
 
-  /**
-   * Check if user is admin
-   * @param {string} userId - User ID
-   * @returns {Promise<boolean>}
-   * @private
-   */
   static async isUserAdmin(userId) {
-    try {
-      const User = require('../models/User');
-      const user = await User.findById(userId).lean();
-      return user?.role === 'admin';
-    } catch {
-      return false;
-    }
+    const user = await User.findById(userId).select('role').lean();
+    return user?.role === 'admin';
   }
 }
 
 module.exports = PrayerService;
+module.exports.PrayerError = PrayerError;
+module.exports.LONGEST_SECONDS = LONGEST_SECONDS;

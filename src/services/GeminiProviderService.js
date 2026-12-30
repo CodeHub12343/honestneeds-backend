@@ -33,11 +33,13 @@ const { convertToGeminiSchema } = require('../utils/geminiSchema');
 const winstonLogger = require('../utils/winstonLogger');
 
 class AIUnavailableError extends Error {
-  constructor(message = 'AI provider is not configured') {
+  constructor(message = 'AI provider is not configured', { busy = false } = {}) {
     super(message);
     this.name = 'AIUnavailableError';
     this.statusCode = 503;
     this.code = 'AI_UNAVAILABLE';
+    // Set up, but overloaded or over its limit just now
+    this.busy = busy;
   }
 }
 
@@ -165,6 +167,62 @@ function logGeneration(record) {
   }
 }
 
+// Gemini often answers "high demand, try again later" and works seconds later.
+const BUSY_WORDS = 'The AI is busy right now. Please try again in a minute.';
+const FAILED_WORDS = 'The AI couldn’t answer that. Please try again.';
+const FIRST_WAIT_MS = 700;
+// The app stops waiting after 30 seconds, so don't start another try after this.
+const LAST_START_MS = 14000;
+
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** @private */
+function troubleWith(error) {
+  const status = Number(error && error.status) || 0;
+  if (status === 429) return 'limit';
+  if (status >= 500) return 'busy';
+  // No answer at all: the connection dropped
+  if (!status && /fetch failed|ECONN|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket|network/i.test(`${error && error.message} ${error && error.cause && error.cause.code}`)) return 'busy';
+  return null;
+}
+
+/**
+ * Ask Gemini, trying again when it's overloaded: twice on the model asked for,
+ * then twice on the other one. Limits are counted per model, so a used-up model
+ * is left straight away.
+ * @returns {Promise<{ response: Object, model: string }>}
+ * @private
+ */
+async function ask(client, { model, feature, ...request }) {
+  const start = Date.now();
+  const other = model === geminiConfig.fastModel ? geminiConfig.model : geminiConfig.fastModel;
+  let wait = FIRST_WAIT_MS;
+  let last;
+  for (const name of new Set([model, other])) {
+    for (let go = 1; go <= 2; go += 1) {
+      try {
+        return { response: await client.models.generateContent({ model: name, ...request }), model: name };
+      } catch (error) {
+        const trouble = troubleWith(error);
+        if (!trouble) throw error;
+        last = error;
+        winstonLogger.warn('Gemini is busy', { feature, model: name, trouble, status: error.status || null });
+        if (trouble === 'limit') break;
+        const wasLast = go === 2 && (name === other || model === other);
+        if (wasLast || Date.now() - start + wait > LAST_START_MS) throw last;
+        await pause(wait + Math.random() * 300);
+        wait *= 2;
+      }
+    }
+  }
+  throw last;
+}
+
+/** What callers see. Google's own words stay in our log. @private */
+function plainError(error) {
+  return troubleWith(error) ? new AIUnavailableError(BUSY_WORDS, { busy: true }) : new AIProviderError(FAILED_WORDS);
+}
+
 class GeminiProviderService {
   /**
    * @returns {boolean} true when a provider key is configured.
@@ -188,14 +246,16 @@ class GeminiProviderService {
     const client = getClient();
     if (!client) throw new AIUnavailableError();
 
-    const useModel = resolveModel(model);
+    let useModel = resolveModel(model);
     const start = Date.now();
     try {
-      const response = await client.models.generateContent({
+      const { response, model: answeredBy } = await ask(client, {
         model: useModel,
+        feature,
         contents: toContents({ prompt }),
         config: buildConfig({ system, effort, maxTokens }),
       });
+      useModel = answeredBy;
 
       assertNotBlocked(response);
 
@@ -219,7 +279,7 @@ class GeminiProviderService {
       if (error instanceof AIProviderError) throw error;
       logGeneration({ feature, model: useModel, kind: 'text', success: false, error: error.message });
       winstonLogger.error('AI completion failed', { feature, provider: 'gemini', error: error.message });
-      throw new AIProviderError(error.message);
+      throw plainError(error);
     }
   }
 
@@ -242,14 +302,16 @@ class GeminiProviderService {
     const client = getClient();
     if (!client) throw new AIUnavailableError();
 
-    const useModel = resolveModel(model);
+    let useModel = resolveModel(model);
     const start = Date.now();
     try {
-      const response = await client.models.generateContent({
+      const { response, model: answeredBy } = await ask(client, {
         model: useModel,
+        feature,
         contents: toContents({ prompt, messages }),
         config: buildConfig({ system, effort, maxTokens, schema }),
       });
+      useModel = answeredBy;
 
       assertNotBlocked(response);
 
@@ -280,7 +342,7 @@ class GeminiProviderService {
       if (error instanceof AIProviderError) throw error;
       logGeneration({ feature, model: useModel, kind: 'json', success: false, error: error.message });
       winstonLogger.error('AI JSON completion failed', { feature, provider: 'gemini', error: error.message });
-      throw new AIProviderError(error.message);
+      throw plainError(error);
     }
   }
 }

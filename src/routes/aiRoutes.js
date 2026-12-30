@@ -12,7 +12,8 @@
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const aiController = require('../controllers/AIController');
-const { authMiddleware, requireAdmin } = require('../middleware/authMiddleware');
+const { authMiddleware } = require('../middleware/authMiddleware');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 const aiConfig = require('../config/ai');
 
 const router = express.Router();
@@ -49,14 +50,14 @@ router.get('/campaigns/:campaignId/viral-score', authMiddleware, aiLimiter, aiCo
 
 // ── AI-05 Content moderation ──────────────────────────────────────────
 router.post('/moderate', authMiddleware, aiLimiter, aiController.moderate);
-router.get('/moderation/queue', requireAdmin, aiController.moderationQueue);
-router.post('/moderation/:resultId/review', requireAdmin, aiController.reviewModeration);
+router.get('/moderation/queue', staff(PERMISSIONS.CONTENT_MODERATION_VIEW), aiController.moderationQueue);
+router.post('/moderation/:resultId/review', staff(PERMISSIONS.CONTENT_MODERATION_ACT), aiController.reviewModeration);
 
 // ── AI-04 Fraud detection (admin) ─────────────────────────────────────
-router.post('/fraud/campaigns/:campaignId/assess', requireAdmin, aiController.assessCampaignFraud);
-router.post('/fraud/users/:userId/assess', requireAdmin, aiController.assessUserFraud);
-router.get('/fraud/queue', requireAdmin, aiController.fraudQueue);
-router.post('/fraud/:assessmentId/review', requireAdmin, aiController.reviewFraud);
+router.post('/fraud/campaigns/:campaignId/assess', staff(PERMISSIONS.FRAUD_ACT, PERMISSIONS.CAMPAIGN_MODERATION_ACT), aiController.assessCampaignFraud);
+router.post('/fraud/users/:userId/assess', staff(PERMISSIONS.FRAUD_ACT, PERMISSIONS.CAMPAIGN_MODERATION_ACT), aiController.assessUserFraud);
+router.get('/fraud/queue', staff(PERMISSIONS.FRAUD_VIEW), aiController.fraudQueue);
+router.post('/fraud/:assessmentId/review', staff(PERMISSIONS.FRAUD_ACT, PERMISSIONS.CAMPAIGN_MODERATION_ACT), aiController.reviewFraud);
 
 // ── AI-06 Recommendations / AI-12 Matchmaking / AI-09 Volunteer match ─
 router.get('/recommendations/campaigns', authMiddleware, aiController.recommendCampaigns);

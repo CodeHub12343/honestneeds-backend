@@ -4,6 +4,7 @@
  * Note: This is a stub implementation. Full functionality can be added as needed.
  */
 
+const PrayerService = require('./PrayerService');
 const Prayer = require('../models/Prayer');
 const User = require('../models/User');
 const { logger } = require('../utils/logger');
@@ -76,57 +77,30 @@ class AdminPrayerService {
    * Bulk approve prayers
    */
   static async bulkApprovePrayers(prayerIds, adminId) {
-    try {
-      const result = await Prayer.updateMany(
-        { _id: { $in: prayerIds } },
-        {
-          $set: {
-            status: 'approved',
-            approved_by: adminId,
-            approved_at: new Date(),
-          },
-        }
-      );
-
-      logger.info(`✅ [AdminPrayerService] Approved ${result.modifiedCount} prayers`);
-
-      return {
-        approved: result.modifiedCount,
-        failed: prayerIds.length - result.modifiedCount,
-      };
-    } catch (error) {
-      logger.error(`❌ [AdminPrayerService] bulkApprovePrayers error: ${error.message}`);
-      throw error;
-    }
+    const done = await this._each(prayerIds, (id) => PrayerService.approvePrayer(id, adminId));
+    return { approved: done, failed: prayerIds.length - done };
   }
 
   /**
    * Bulk reject prayers
    */
   static async bulkRejectPrayers(prayerIds, reason, adminId) {
-    try {
-      const result = await Prayer.updateMany(
-        { _id: { $in: prayerIds } },
-        {
-          $set: {
-            status: 'rejected',
-            rejection_reason: reason,
-            rejected_by: adminId,
-            rejected_at: new Date(),
-          },
-        }
-      );
+    const done = await this._each(prayerIds, (id) => PrayerService.rejectPrayer(id, adminId, reason));
+    return { rejected: done, failed: prayerIds.length - done };
+  }
 
-      logger.info(`❌ [AdminPrayerService] Rejected ${result.modifiedCount} prayers`);
-
-      return {
-        rejected: result.modifiedCount,
-        failed: prayerIds.length - result.modifiedCount,
-      };
-    } catch (error) {
-      logger.error(`❌ [AdminPrayerService] bulkRejectPrayers error: ${error.message}`);
-      throw error;
+  /** Staff decisions take the same steps as an organizer's, so counts and notices match. */
+  static async _each(prayerIds, work) {
+    let done = 0;
+    for (const id of prayerIds.slice(0, 200)) {
+      try {
+        await work(id);
+        done += 1;
+      } catch (error) {
+        logger.warn(`Prayer ${id} skipped: ${error.message}`);
+      }
     }
+    return done;
   }
 
   /**
@@ -141,6 +115,8 @@ class AdminPrayerService {
             status: 'flagged',
             flag_reason: reason,
             flagged_at: new Date(),
+            // Off the page until someone decides.
+            visibility: 'private',
           },
         }
       );

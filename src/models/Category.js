@@ -38,7 +38,6 @@ const categorySchema = new mongoose.Schema(
     parent_category: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Category',
-      sparse: true,
     },
     sub_categories: [
       {
@@ -107,7 +106,6 @@ const categorySchema = new mongoose.Schema(
 );
 
 // Indexes
-categorySchema.index({ slug: 1 });
 categorySchema.index({ is_active: 1, display_order: 1 });
 categorySchema.index({ parent_category: 1 });
 categorySchema.index({ is_featured: 1 });

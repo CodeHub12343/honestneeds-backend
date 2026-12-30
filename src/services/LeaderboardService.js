@@ -30,7 +30,7 @@ class LeaderboardService {
    */
   static async getLeaderboard(category = 'xp', opts = {}) {
     const cat = LEADERBOARD_CATEGORIES[category];
-    if (!cat) throw new Error(`Unknown leaderboard category: ${category}`);
+    if (!cat) throw Object.assign(new Error('We couldn’t find that leaderboard.'), { statusCode: 404 });
 
     const period = LEADERBOARD_PERIODS.includes(opts.period) ? opts.period : 'all_time';
     const limit = Math.min(Math.max(parseInt(opts.limit) || 20, 1), 100);

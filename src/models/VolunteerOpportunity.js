@@ -97,6 +97,8 @@ const VolunteerOpportunitySchema = new mongoose.Schema(
     // ── Lifecycle ───────────────────────────────────────────────
     start_date: { type: Date, default: null },
     end_date: { type: Date, default: null, index: true },
+    // Closed because every place was taken, so it can reopen if someone drops out.
+    filled: { type: Boolean, default: false },
     status: {
       type: String,
       enum: ['open', 'closed', 'expired'],
@@ -121,10 +123,20 @@ VolunteerOpportunitySchema.index({ title: 'text', description: 'text' });
 /**
  * Whether the opportunity is still accepting applications.
  */
+/**
+ * The last day is kept as midnight UTC at its start, and lasts until midnight in New York
+ * at its end. Winter time is used all year, so nobody loses the last hour.
+ */
+const LAST_DAY = 29 * 60 * 60 * 1000;
+VolunteerOpportunitySchema.statics.stillOn = (now = Date.now()) => ({ $or: [{ end_date: null }, { end_date: { $gt: new Date(now - LAST_DAY) } }] });
+VolunteerOpportunitySchema.methods.isOver = function isOver() {
+  return !!this.end_date && this.end_date.getTime() <= Date.now() - LAST_DAY;
+};
+
 VolunteerOpportunitySchema.methods.isAcceptingApplications = function isAcceptingApplications() {
   if (this.deleted_at) return false;
   if (this.status !== 'open') return false;
-  if (this.end_date && new Date() > this.end_date) return false;
+  if (this.isOver()) return false;
   if (this.slots_filled >= this.slots_available) return false;
   return true;
 };
@@ -145,7 +157,8 @@ VolunteerOpportunitySchema.methods.getPublicView = function getPublicView() {
     slots_filled: this.slots_filled,
     start_date: this.start_date,
     end_date: this.end_date,
-    status: this.status,
+    status: this.status === 'open' && this.isOver() ? 'expired' : this.status,
+    is_full: this.slots_filled >= this.slots_available,
     applications_count: this.applications_count,
     created_at: this.created_at,
     business: obj.business_id && obj.business_id.business_name ? obj.business_id : undefined,

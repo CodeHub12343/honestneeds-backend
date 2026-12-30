@@ -11,6 +11,7 @@ const VolunteerApplication = require('../models/VolunteerApplication');
 const BusinessProfile = require('../models/BusinessProfile');
 const User = require('../models/User');
 const NotificationDispatcher = require('./NotificationDispatcher');
+const { outOfSight, isInSight, lookFor } = require('./businessAccess');
 const winstonLogger = require('../utils/winstonLogger');
 
 class OpportunityError extends Error {
@@ -27,10 +28,10 @@ class VolunteerOpportunityService {
    * Resolve the caller's business profile or throw.
    * @private
    */
-  static async _requireOwnBusiness(userId) {
+  static async _requireOwnBusiness(userId, evenSuspended = false) {
     const profile = await BusinessProfile.findOne({ user_id: userId, deleted_at: null });
-    if (!profile) throw new OpportunityError('Business profile required', 403, 'NO_BUSINESS_PROFILE');
-    if (profile.status === 'suspended') throw new OpportunityError('Business is suspended', 403, 'BUSINESS_SUSPENDED');
+    if (!profile) throw new OpportunityError('Set up your business page first', 403, 'NO_BUSINESS_PROFILE');
+    if (profile.status === 'suspended' && !evenSuspended) throw new OpportunityError('Your business page is switched off', 403, 'BUSINESS_SUSPENDED');
     return profile;
   }
 
@@ -52,6 +53,7 @@ class VolunteerOpportunityService {
   static async create(userId, data = {}) {
     const profile = await this._requireOwnBusiness(userId);
 
+    this._checkDates(data.start_date, data.end_date, true);
     const opportunity = await VolunteerOpportunity.create({
       business_id: profile._id,
       posted_by: userId,
@@ -85,16 +87,48 @@ class VolunteerOpportunityService {
       'title', 'description', 'category', 'skills_required', 'is_remote', 'location',
       'time_commitment', 'slots_available', 'start_date', 'end_date',
     ];
+    const places = updates.slots_available;
+    if (places !== undefined && (!Number.isInteger(places) || places < Math.max(1, opportunity.slots_filled))) {
+      throw new OpportunityError(
+        opportunity.slots_filled ? `${opportunity.slots_filled} of the places are already taken, so you can’t go below that` : 'Enter 1 place or more',
+        400,
+        'INVALID_PLACES'
+      );
+    }
+    const sameEnd = String(updates.end_date || '').slice(0, 10) === (opportunity.end_date?.toISOString().slice(0, 10) ?? '');
+    this._checkDates(
+      updates.start_date === undefined ? opportunity.start_date : updates.start_date,
+      updates.end_date === undefined ? opportunity.end_date : updates.end_date,
+      updates.end_date !== undefined && !sameEnd
+    );
     for (const key of ALLOWED) {
-      if (updates[key] !== undefined) opportunity[key] = updates[key];
+      if (updates[key] !== undefined) opportunity[key] = typeof updates[key] === 'string' ? updates[key].trim() : updates[key];
+    }
+    // A job that closed because it was full opens again when places are added.
+    const full = opportunity.slots_filled >= opportunity.slots_available;
+    if (opportunity.status === 'closed' && opportunity.filled && !full) {
+      opportunity.status = 'open';
+      opportunity.filled = false;
+    } else if (opportunity.status === 'open' && full) {
+      opportunity.status = 'closed';
+      opportunity.filled = true;
     }
     await opportunity.save();
     return opportunity.getPublicView();
   }
 
+  /** @private `future`: the last day is new, so it can't already have gone. */
+  static _checkDates(start, end, future) {
+    if (!end) return;
+    const last = new Date(end);
+    if (start && last < new Date(start)) throw new OpportunityError('The last day needs to be after the first', 400, 'INVALID_DATES');
+    if (future && new VolunteerOpportunity({ end_date: last }).isOver()) throw new OpportunityError('Choose a last day that hasn’t passed', 400, 'INVALID_DATES');
+  }
+
   static async close(userId, opportunityId) {
-    const opportunity = await this._loadOwned(userId, opportunityId);
+    const opportunity = await this._loadOwned(userId, opportunityId, true);
     opportunity.status = 'closed';
+    opportunity.filled = false;
     await opportunity.save();
     return opportunity.getPublicView();
   }
@@ -110,38 +144,47 @@ class VolunteerOpportunityService {
     const profile = await this._requireOwnBusiness(userId);
 
     const application = await VolunteerApplication.findById(applicationId);
-    if (!application) throw new OpportunityError('Application not found', 404, 'APPLICATION_NOT_FOUND');
+    if (!application) throw new OpportunityError('We couldn’t find that application', 404, 'APPLICATION_NOT_FOUND');
     if (application.business_id.toString() !== profile._id.toString()) {
-      throw new OpportunityError('Not your application to review', 403, 'FORBIDDEN');
+      throw new OpportunityError('That application is for another business', 403, 'FORBIDDEN');
     }
     if (application.status !== 'pending') {
-      throw new OpportunityError('Application already reviewed', 409, 'ALREADY_REVIEWED');
+      throw new OpportunityError('You’ve already answered this application', 409, 'ALREADY_REVIEWED');
     }
 
     const opportunity = await VolunteerOpportunity.findById(application.opportunity_id);
 
-    if (decision === 'accept') {
-      if (opportunity && opportunity.slots_filled >= opportunity.slots_available) {
-        throw new OpportunityError('No slots remaining', 409, 'NO_SLOTS');
-      }
-      application.status = 'accepted';
-      if (opportunity) {
-        opportunity.slots_filled += 1;
-        if (opportunity.slots_filled >= opportunity.slots_available) opportunity.status = 'closed';
-        await opportunity.save();
-      }
-    } else if (decision === 'reject') {
-      application.status = 'rejected';
-    } else {
-      throw new OpportunityError('Invalid decision', 400, 'INVALID_DECISION');
+    if (!['accept', 'reject'].includes(decision)) throw new OpportunityError('Choose yes or no', 400, 'INVALID_DECISION');
+    const saidYes = decision === 'accept';
+    if (saidYes && !(await User.exists({ _id: application.volunteer_id, deleted_at: null, blocked: { $ne: true } }))) {
+      throw new OpportunityError('This person has closed their account', 409, 'PERSON_GONE');
     }
 
-    application.decision_note = note;
-    application.status_changed_at = new Date();
-    await application.save();
+    // Take a place first, in one step, so two people can't be given the last one.
+    if (saidYes) {
+      const place = await VolunteerOpportunity.findOneAndUpdate(
+        { _id: application.opportunity_id, deleted_at: null, $expr: { $lt: ['$slots_filled', '$slots_available'] } },
+        { $inc: { slots_filled: 1 } },
+        { new: true }
+      );
+      if (!place) throw new OpportunityError('Every place has been taken', 409, 'NO_SLOTS');
+    }
+    const answered = await VolunteerApplication.findOneAndUpdate(
+      { _id: applicationId, status: 'pending' },
+      { $set: { status: saidYes ? 'accepted' : 'rejected', decision_note: note, status_changed_at: new Date() } },
+      { new: true, runValidators: true }
+    );
+    if (!answered) {
+      if (saidYes) await VolunteerOpportunity.updateOne({ _id: application.opportunity_id }, { $inc: { slots_filled: -1 } });
+      throw new OpportunityError('You’ve already answered this application', 409, 'ALREADY_REVIEWED');
+    }
+    if (saidYes) {
+      await VolunteerOpportunity.updateOne(
+        { _id: application.opportunity_id, status: 'open', $expr: { $gte: ['$slots_filled', '$slots_available'] } },
+        { $set: { status: 'closed', filled: true } }
+      );
+    }
 
-    // On accept, open the direct-messaging channel so the business and the
-    // volunteer can coordinate the work themselves. Best-effort.
     if (decision === 'accept') {
       await this._openApplicationConversation({
         businessUserId: userId,
@@ -162,7 +205,7 @@ class VolunteerOpportunityService {
       },
     });
 
-    return application.toObject();
+    return answered.toObject();
   }
 
   /**
@@ -201,25 +244,50 @@ class VolunteerOpportunityService {
     }
   }
 
+  /** The business has confirmed the time, so it counts toward the volunteer's level. */
+  static async _creditHours(userId, application, hours) {
+    const VolunteerProfile = require('../models/VolunteerProfile');
+    const profile = hours >= 0.25 && (await VolunteerProfile.findByUserId(application.volunteer_id));
+    if (!profile) return;
+    const VolunteerProgramService = require('./VolunteerProgramService');
+    const { VOLUNTEER_XP } = require('../config/volunteerProgram');
+    await require('../models/VolunteerHourLog').create({
+      volunteer_id: application.volunteer_id,
+      volunteer_profile_id: profile._id,
+      source: 'opportunity',
+      whole_job: true,
+      opportunity_id: application.opportunity_id,
+      business_id: application.business_id,
+      hours,
+      activity_date: new Date(),
+      status: 'verified',
+      verified_by: userId,
+      verified_at: new Date(),
+      verifier_role: 'business',
+    });
+    await VolunteerProgramService.credit(profile._id, { hours, xp: Math.round(hours * VOLUNTEER_XP.per_verified_hour) });
+  }
+
   /**
    * Business marks an accepted application complete and logs hours.
    */
   static async completeApplication(userId, applicationId, hours = 0) {
-    const profile = await this._requireOwnBusiness(userId);
+    const profile = await this._requireOwnBusiness(userId, true);
     const application = await VolunteerApplication.findById(applicationId);
     if (!application || application.business_id.toString() !== profile._id.toString()) {
-      throw new OpportunityError('Application not found', 404, 'APPLICATION_NOT_FOUND');
+      throw new OpportunityError('We couldn’t find that application', 404, 'APPLICATION_NOT_FOUND');
     }
-    if (application.status !== 'accepted') {
-      throw new OpportunityError('Only accepted applications can be completed', 409, 'INVALID_STATE');
-    }
+    const given = Number(hours) || 0;
+    if (given < 0 || given > 300) throw new OpportunityError('Enter up to 300 hours', 400, 'INVALID_HOURS');
+    const done = await VolunteerApplication.updateOne(
+      { _id: applicationId, status: 'accepted' },
+      { $set: { status: 'completed', hours_logged: given, completed_at: new Date(), status_changed_at: new Date() } }
+    );
+    if (!done.modifiedCount) throw new OpportunityError('Accept this person before marking their help as done', 409, 'INVALID_STATE');
     application.status = 'completed';
-    application.hours_logged = Math.max(0, Number(hours) || 0);
-    application.completed_at = new Date();
-    application.status_changed_at = new Date();
-    await application.save();
+    application.hours_logged = given;
+    await this._creditHours(userId, application, given).catch((err) => winstonLogger.warn('Failed to credit volunteer hours', { error: err.message }));
 
-    // Notify the volunteer their work was marked complete (best-effort).
     const opportunity = await VolunteerOpportunity.findById(application.opportunity_id).select('title').lean();
     NotificationDispatcher.notify({
       userId: application.volunteer_id,
@@ -240,13 +308,13 @@ class VolunteerOpportunityService {
    * (business/owner view), with the volunteer and opportunity populated.
    */
   static async getApplicationForOwner(userId, applicationId) {
-    const profile = await this._requireOwnBusiness(userId);
+    const profile = await this._requireOwnBusiness(userId, true);
     const application = await VolunteerApplication.findById(applicationId)
-      .populate('volunteer_id', 'display_name username email avatar_url')
+      .populate('volunteer_id', 'display_name username avatar_url')
       .populate('opportunity_id', 'title category status slots_available slots_filled')
       .lean();
     if (!application || application.business_id.toString() !== profile._id.toString()) {
-      throw new OpportunityError('Application not found', 404, 'APPLICATION_NOT_FOUND');
+      throw new OpportunityError('We couldn’t find that application', 404, 'APPLICATION_NOT_FOUND');
     }
     return application;
   }
@@ -255,7 +323,7 @@ class VolunteerOpportunityService {
    * List applications for one of the caller's opportunities.
    */
   static async listApplicationsForOpportunity(userId, opportunityId, { page = 1, limit = 20, status } = {}) {
-    await this._loadOwned(userId, opportunityId);
+    await this._loadOwned(userId, opportunityId, true);
     const skip = (page - 1) * limit;
     const query = { opportunity_id: opportunityId };
     if (status) query.status = status;
@@ -265,7 +333,7 @@ class VolunteerOpportunityService {
         .sort({ created_at: -1 })
         .skip(skip)
         .limit(limit)
-        .populate('volunteer_id', 'display_name username email avatar_url')
+        .populate('volunteer_id', 'display_name username avatar_url')
         .lean(),
       VolunteerApplication.countDocuments(query),
     ]);
@@ -279,7 +347,7 @@ class VolunteerOpportunityService {
    * @param {Object} [opts] - { page, limit, status }
    */
   static async listOwn(userId, { page = 1, limit = 20, status } = {}) {
-    const profile = await this._requireOwnBusiness(userId);
+    const profile = await this._requireOwnBusiness(userId, true);
     const skip = (page - 1) * limit;
     const query = { business_id: profile._id, deleted_at: null };
     if (status) query.status = status;
@@ -306,11 +374,15 @@ class VolunteerOpportunityService {
     const limit = Math.min(50, Math.max(1, parseInt(opts.limit, 10) || 20));
     const skip = (page - 1) * limit;
 
-    const query = { deleted_at: null, status: 'open' };
+    const query = {
+      deleted_at: null,
+      status: 'open',
+      business_id: { $nin: await outOfSight() },
+      $and: [VolunteerOpportunity.stillOn(), ...lookFor(opts.q, ['title', 'description', 'skills_required', 'location.city'])],
+    };
     if (opts.category) query.category = opts.category;
     if (opts.is_remote === true || opts.is_remote === 'true') query.is_remote = true;
     if (opts.city) query['location.city'] = new RegExp(`^${escapeRegex(opts.city)}$`, 'i');
-    if (opts.q && opts.q.trim()) query.$text = { $search: opts.q.trim() };
 
     const [docs, total] = await Promise.all([
       VolunteerOpportunity.find(query)
@@ -327,10 +399,15 @@ class VolunteerOpportunityService {
     };
   }
 
-  static async getById(opportunityId) {
+  /** Jobs of a hidden business can still be opened by its owner and the people who applied. */
+  static async getById(opportunityId, viewerId = null) {
     const opportunity = await VolunteerOpportunity.findOne({ _id: opportunityId, deleted_at: null })
       .populate('business_id', 'business_name slug logo_url is_verified');
-    if (!opportunity) throw new OpportunityError('Opportunity not found', 404, 'OPPORTUNITY_NOT_FOUND');
+    if (!opportunity) throw new OpportunityError('We couldn’t find that job', 404, 'OPPORTUNITY_NOT_FOUND');
+    const mine = viewerId && String(opportunity.posted_by) === String(viewerId);
+    if (!mine && !(await isInSight(opportunity.business_id?._id)) && !(viewerId && (await VolunteerApplication.exists({ opportunity_id: opportunityId, volunteer_id: viewerId })))) {
+      throw new OpportunityError('We couldn’t find that job', 404, 'OPPORTUNITY_NOT_FOUND');
+    }
     return opportunity.getPublicView();
   }
 
@@ -342,35 +419,38 @@ class VolunteerOpportunityService {
    */
   static async apply(volunteerId, opportunityId, data = {}) {
     const user = await User.findById(volunteerId);
-    if (!user || user.deleted_at) throw new OpportunityError('User not found', 404, 'USER_NOT_FOUND');
+    if (!user || user.deleted_at) throw new OpportunityError('We couldn’t find your account', 404, 'USER_NOT_FOUND');
 
     const opportunity = await VolunteerOpportunity.findOne({ _id: opportunityId, deleted_at: null });
-    if (!opportunity) throw new OpportunityError('Opportunity not found', 404, 'OPPORTUNITY_NOT_FOUND');
-    if (!opportunity.isAcceptingApplications()) {
-      throw new OpportunityError('This opportunity is not accepting applications', 409, 'NOT_ACCEPTING');
+    if (!opportunity) throw new OpportunityError('We couldn’t find that job', 404, 'OPPORTUNITY_NOT_FOUND');
+    if (!opportunity.isAcceptingApplications() || !(await isInSight(opportunity.business_id))) {
+      throw new OpportunityError('This job isn’t taking any more people', 409, 'NOT_ACCEPTING');
     }
     if (opportunity.posted_by.toString() === volunteerId.toString()) {
-      throw new OpportunityError('You cannot apply to your own opportunity', 400, 'OWN_OPPORTUNITY');
+      throw new OpportunityError('This is your own job post', 400, 'OWN_OPPORTUNITY');
     }
 
     const existing = await VolunteerApplication.findOne({ opportunity_id: opportunityId, volunteer_id: volunteerId });
-    if (existing) {
-      throw new OpportunityError('You have already applied to this opportunity', 409, 'ALREADY_APPLIED');
+    if (existing && existing.status !== 'withdrawn') {
+      throw new OpportunityError('You’ve already applied for this job', 409, 'ALREADY_APPLIED');
     }
 
-    const application = await VolunteerApplication.create({
-      opportunity_id: opportunityId,
-      business_id: opportunity.business_id,
-      volunteer_id: volunteerId,
-      message: data.message || '',
+    const details = {
+      message: (data.message || '').trim(),
       relevant_skills: Array.isArray(data.relevant_skills) ? data.relevant_skills : [],
-      contact_email: data.contact_email || user.email || '',
-      contact_phone: data.contact_phone || '',
+      contact_email: (data.contact_email || '').trim(),
+      contact_phone: (data.contact_phone || '').trim(),
       application_answers: this._sanitizeAnswers(data.application_answers),
       status: 'pending',
-    });
+      decision_note: null,
+      status_changed_at: new Date(),
+    };
+    // Someone who took their application back can apply again.
+    const application = existing
+      ? await VolunteerApplication.findByIdAndUpdate(existing._id, { $set: details }, { new: true, runValidators: true })
+      : await VolunteerApplication.create({ opportunity_id: opportunityId, business_id: opportunity.business_id, volunteer_id: volunteerId, ...details });
 
-    await VolunteerOpportunity.updateOne({ _id: opportunityId }, { $inc: { applications_count: 1 } });
+    if (!existing) await VolunteerOpportunity.updateOne({ _id: opportunityId }, { $inc: { applications_count: 1 } });
 
     // Notify the business owner of the new application (best-effort).
     NotificationDispatcher.notify({
@@ -392,23 +472,20 @@ class VolunteerOpportunityService {
   static async withdraw(volunteerId, applicationId) {
     const application = await VolunteerApplication.findById(applicationId);
     if (!application || application.volunteer_id.toString() !== volunteerId.toString()) {
-      throw new OpportunityError('Application not found', 404, 'APPLICATION_NOT_FOUND');
+      throw new OpportunityError('We couldn’t find that application', 404, 'APPLICATION_NOT_FOUND');
     }
-    if (!['pending', 'accepted'].includes(application.status)) {
-      throw new OpportunityError('Application cannot be withdrawn', 409, 'INVALID_STATE');
-    }
-    // Free the slot if it had been accepted.
-    if (application.status === 'accepted') {
-      await VolunteerOpportunity.updateOne(
-        { _id: application.opportunity_id, slots_filled: { $gt: 0 } },
-        { $inc: { slots_filled: -1 } }
-      );
-    }
+    const before = await VolunteerApplication.findOneAndUpdate(
+      { _id: applicationId, status: { $in: ['pending', 'accepted'] } },
+      { $set: { status: 'withdrawn', status_changed_at: new Date() } }
+    );
+    if (!before) throw new OpportunityError('This application is already closed', 409, 'INVALID_STATE');
     application.status = 'withdrawn';
-    application.status_changed_at = new Date();
-    await application.save();
+    if (before.status === 'accepted') {
+      await VolunteerOpportunity.updateOne({ _id: application.opportunity_id, slots_filled: { $gt: 0 } }, { $inc: { slots_filled: -1 } });
+      // Their place is free again.
+      await VolunteerOpportunity.updateOne({ _id: application.opportunity_id, status: 'closed', filled: true }, { $set: { status: 'open', filled: false } });
+    }
 
-    // Notify the business owner the applicant pulled out (best-effort).
     const opportunity = await VolunteerOpportunity.findById(application.opportunity_id)
       .select('title posted_by')
       .lean();
@@ -475,12 +552,12 @@ class VolunteerOpportunityService {
    * Load an opportunity owned by the caller or throw.
    * @private
    */
-  static async _loadOwned(userId, opportunityId) {
-    const profile = await this._requireOwnBusiness(userId);
+  static async _loadOwned(userId, opportunityId, evenSuspended = false) {
+    const profile = await this._requireOwnBusiness(userId, evenSuspended);
     const opportunity = await VolunteerOpportunity.findOne({ _id: opportunityId, deleted_at: null });
-    if (!opportunity) throw new OpportunityError('Opportunity not found', 404, 'OPPORTUNITY_NOT_FOUND');
+    if (!opportunity) throw new OpportunityError('We couldn’t find that job', 404, 'OPPORTUNITY_NOT_FOUND');
     if (opportunity.business_id.toString() !== profile._id.toString()) {
-      throw new OpportunityError('Not your opportunity', 403, 'FORBIDDEN');
+      throw new OpportunityError('That job belongs to another business', 403, 'FORBIDDEN');
     }
     return opportunity;
   }

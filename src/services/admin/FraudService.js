@@ -26,11 +26,7 @@ class FraudService {
           .sort({ risk_score: -1 })
           .limit(20)
           .lean(),
-        Alert.find({ status: { $in: ['open', 'investigating'] } })
-          .sort({ severity: -1, created_at: -1 })
-          .limit(20)
-          .populate('assigned_to', 'display_name email')
-          .lean(),
+        this.listAlerts({ status: { $in: ['open', 'investigating'] }, limit: 20 }).then((r) => r.alerts),
       ]);
 
     const toMap = (agg) =>
@@ -63,13 +59,19 @@ class FraudService {
     if (alertType) filter.alert_type = alertType;
 
     const [alerts, total] = await Promise.all([
-      Alert.find(filter)
-        .sort({ severity: -1, created_at: -1 })
-        .skip(skip)
-        .limit(limit)
-        .populate('assigned_to', 'display_name email')
-        .populate('resolved_by', 'display_name email')
-        .lean(),
+      Alert.aggregate([
+        { $match: filter },
+        { $addFields: { rank: { $indexOfArray: [['low', 'medium', 'high', 'critical'], '$severity'] } } },
+        { $sort: { rank: -1, created_at: -1 } },
+        { $skip: skip },
+        { $limit: limit },
+        { $project: { rank: 0 } },
+      ]).then((found) =>
+        Alert.populate(found, [
+          { path: 'assigned_to', select: 'display_name email' },
+          { path: 'resolved_by', select: 'display_name email' },
+        ])
+      ),
       Alert.countDocuments(filter),
     ]);
     return { alerts, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) || 1 } };
@@ -85,6 +87,9 @@ class FraudService {
       err.statusCode = 404;
       err.code = 'ALERT_NOT_FOUND';
       throw err;
+    }
+    if (['resolved', 'dismissed'].includes(alert.status)) {
+      throw Object.assign(new Error('Someone has already dealt with this alert'), { statusCode: 409, code: 'ALREADY_SORTED' });
     }
     const before = { status: alert.status };
 
@@ -123,7 +128,7 @@ class FraudService {
       action: `alert.${action}`,
       entityType: 'Report',
       entityId: alert._id,
-      description: `Alert ${action}: ${alert.title}`,
+      description: `Alert ${{ assign: 'taken on', resolve: 'sorted', dismiss: 'dismissed', escalate: 'passed up' }[action]}: ${alert.title}`,
       changes: { before, after: { status: alert.status } },
       metadata: { notes },
       req,
@@ -160,10 +165,10 @@ class FraudService {
       adminId,
       action: `fraud_assessment.${decision}`,
       entityType: assessment.subject_type === 'campaign' ? 'Campaign' : 'User',
-      entityId: assessment._id,
+      entityId: assessment.subject_id,
       description: `Fraud assessment ${decision === 'clear' ? 'cleared' : 'confirmed as fraud'}`,
       changes: { before, after: { review_status: assessment.review_status } },
-      metadata: { notes, subject_type: assessment.subject_type, subject_id: assessment.subject_id },
+      metadata: { notes, assessment_id: String(assessment._id) },
       req,
     });
     return assessment.toObject();

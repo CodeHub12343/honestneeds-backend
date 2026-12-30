@@ -53,6 +53,11 @@ const VolunteerHourLogSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+    assignment_id: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'VolunteerAssignment',
+    },
+    whole_job: { type: Boolean },
     business_id: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'BusinessProfile',
@@ -63,7 +68,13 @@ const VolunteerHourLogSchema = new mongoose.Schema(
       type: Number,
       required: [true, 'Hours are required'],
       min: [0.25, 'Hours must be at least 0.25'],
-      max: [24, 'A single log cannot exceed 24 hours'],
+      validate: {
+        // A finished job is reported once, so it can cover more than one day.
+        validator(v) {
+          return v <= (this.whole_job ? 300 : 24);
+        },
+        message: 'You can add up to 24 hours for one day',
+      },
     },
     activity_date: {
       type: Date,
@@ -120,6 +131,8 @@ VolunteerHourLogSchema.index({ volunteer_id: 1, status: 1 });
 VolunteerHourLogSchema.index({ campaign_id: 1, status: 1 });
 VolunteerHourLogSchema.index({ opportunity_id: 1, status: 1 });
 VolunteerHourLogSchema.index({ status: 1, created_at: -1 });
+// One record per finished job, however many times "done" is pressed.
+VolunteerHourLogSchema.index({ assignment_id: 1 }, { unique: true, partialFilterExpression: { assignment_id: { $type: 'objectId' } } });
 
 VolunteerHourLogSchema.methods.isVerifiable = function isVerifiable() {
   return this.status === 'pending';

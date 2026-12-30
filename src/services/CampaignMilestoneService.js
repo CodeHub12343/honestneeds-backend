@@ -34,7 +34,7 @@ function computeMeters(campaign) {
   // Funding — sum across fundraising goals
   const fundraisingGoals = (campaign.goals || []).filter((g) => g.goal_type === 'fundraising');
   if (fundraisingGoals.length > 0) {
-    const value = fundraisingGoals.reduce((s, g) => s + (g.current_amount || 0), 0);
+    const value = campaign.metrics?.total_donation_amount || 0;
     const goal = fundraisingGoals.reduce((s, g) => s + (g.target_amount || 0), 0);
     if (goal > 0) meters.funding = { value, goal };
   }

@@ -13,10 +13,20 @@ const objectId = Joi.string()
   });
 
 const attachmentSchema = Joi.object({
-  url: Joi.string().uri().required().messages({
-    'string.uri': 'Attachment url must be a valid HTTP/HTTPS URL',
-    'any.required': 'Attachment url is required',
-  }),
+  // Only what our own upload gave back, never a link from somewhere else.
+  url: Joi.string()
+    .uri({ scheme: ['https'] })
+    .custom((value, helpers) =>
+      value.startsWith(`https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME}/image/upload/`)
+        ? value
+        : helpers.error('string.uri')
+    )
+    .required()
+    .messages({
+      'string.uri': 'That photo can’t be sent. Add it again',
+      'string.uriCustomScheme': 'That photo can’t be sent. Add it again',
+      'any.required': 'That photo can’t be sent. Add it again',
+    }),
   type: Joi.string().valid('image', 'file', 'video', 'audio').default('file'),
   name: Joi.string().max(255).allow(null, ''),
   size_bytes: Joi.number().integer().min(0).allow(null),
@@ -36,7 +46,7 @@ const messageValidators = {
       .default('direct'),
     campaign_id: objectId.allow(null),
     subject: Joi.string().max(200).allow(null, ''),
-    body: Joi.string().max(5000).allow('').default(''),
+    body: Joi.string().max(5000).allow('').default('').messages({ 'string.max': 'Messages can be up to 5,000 characters' }),
     attachments: Joi.array().items(attachmentSchema).max(10).default([]),
   })
     // Either body or at least one attachment must be present to send a message.
@@ -58,14 +68,14 @@ const messageValidators = {
    * POST /api/messages/conversations/:id/messages
    */
   sendMessageSchema: Joi.object({
-    body: Joi.string().max(5000).allow('').default(''),
+    body: Joi.string().max(5000).allow('').default('').messages({ 'string.max': 'Messages can be up to 5,000 characters' }),
     attachments: Joi.array().items(attachmentSchema).max(10).default([]),
   }).custom((value, helpers) => {
     const hasBody = value.body && value.body.trim().length > 0;
     const hasAttachments = value.attachments && value.attachments.length > 0;
     if (!hasBody && !hasAttachments) {
       return helpers.error('any.custom', {
-        message: 'A message must contain text or at least one attachment',
+        message: 'Write something, or add a photo',
       });
     }
     return value;
@@ -76,9 +86,9 @@ const messageValidators = {
    * PATCH /api/messages/messages/:messageId
    */
   editMessageSchema: Joi.object({
-    body: Joi.string().min(1).max(5000).required().messages({
-      'string.empty': 'Message body cannot be empty',
-      'any.required': 'Message body is required',
+    body: Joi.string().trim().min(1).max(5000).required().messages({
+      'string.empty': 'Write something first',
+      'any.required': 'Write something first',
     }),
   }),
 

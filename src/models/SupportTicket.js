@@ -17,6 +17,7 @@
  */
 
 const mongoose = require('mongoose');
+const dropOldIndex = require('../utils/dropOldIndex');
 
 const STATUSES = ['open', 'pending', 'resolved', 'closed'];
 const PRIORITIES = ['low', 'normal', 'high', 'urgent'];
@@ -81,16 +82,7 @@ const supportTicketSchema = new mongoose.Schema(
   { timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' } }
 );
 
-// One-open-per-user. The partial filter keeps resolved/closed rows out so
-// a user can always open a new ticket after one closes.
-supportTicketSchema.index(
-  { user_id: 1, status: 1 },
-  {
-    unique: true,
-    partialFilterExpression: { status: { $in: ['open', 'pending'] } },
-    name: 'one_open_per_user',
-  }
-);
+supportTicketSchema.index({ user_id: 1, status: 1 }, { name: 'by_member_and_status' });
 supportTicketSchema.index({ status: 1, last_user_message_at: 1 });
 
 supportTicketSchema.statics.STATUSES = STATUSES;
@@ -98,6 +90,8 @@ supportTicketSchema.statics.PRIORITIES = PRIORITIES;
 supportTicketSchema.statics.CATEGORIES = CATEGORIES;
 
 const SupportTicket = mongoose.model('SupportTicket', supportTicketSchema);
+// It allowed one open conversation each, and made a reply to a second one fail.
+dropOldIndex(SupportTicket, 'one_open_per_user');
 
 // ── Messages ──────────────────────────────────────────────────────────────
 

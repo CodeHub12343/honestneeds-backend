@@ -26,7 +26,8 @@ describe('AuditLogger', () => {
     expect(payload.admin_id).toBe('admin-1');
     expect(payload.action_type).toBe('thing.changed');
     expect(payload.changes).toEqual({ before: { x: 1 }, after: { x: 2 } });
-    expect(payload.ip_address).toBe('1.2.3.4');
+    // The connection's own address: the header can be typed by anyone
+    expect(payload.ip_address).toBe('9.9.9.9');
     expect(payload.user_agent).toBe('jest');
     expect(payload.status).toBe('success');
   });

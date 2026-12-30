@@ -32,7 +32,7 @@ function resolveActorId(actor, req) {
 function extractContext(req) {
   if (!req) return {};
   return {
-    ip_address: (req.headers && (req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.ip,
+    ip_address: req.ip,
     user_agent: req.headers && req.headers['user-agent'],
   };
 }

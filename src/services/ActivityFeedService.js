@@ -17,11 +17,15 @@ const Notification = require('../models/Notification');
 /**
  * Maps a UI filter key to the set of Notification `type` values it covers.
  */
+// The same groups as features/notifications/kinds.ts in the app.
 const FILTER_TYPE_GROUPS = {
-  messages: ['new_message'],
-  donations: ['donation_received', 'goal_reached'],
-  campaigns: ['campaign_activated', 'campaign_ended', 'goal_reached'],
-  system: ['system_alert', 'admin_message'],
+  prayers: /pray/,
+  donations: /^(donation|sponsorship|refund)/,
+  campaigns: /^(goal|milestone|campaign|comment)/,
+  messages: /^new_message/,
+  earnings: /^(share_|referral|payout)/,
+  volunteering: /^(volunteer|opportunity|hope_responder)/,
+  system: /^(system_alert|admin_message|identity)/,
 };
 
 class ActivityFeedService {
@@ -92,7 +96,7 @@ class ActivityFeedService {
     try {
       const query = { user_id: userId, archived: false };
       if (filter && filter !== 'all' && FILTER_TYPE_GROUPS[filter]) {
-        query.type = { $in: FILTER_TYPE_GROUPS[filter] };
+        query.type = FILTER_TYPE_GROUPS[filter];
       }
 
       const activities = await Notification.find(query)
@@ -211,27 +215,19 @@ class ActivityFeedService {
    * @param {string} userId - User ID
    * @returns {Promise<Object>} Filter options
    */
-  static async getActivityFilters(userId) {
-    try {
-      return {
-        eventTypes: [
-          { id: 'campaign_activated', label: 'Campaign Activated', icon: 'Rocket' },
-          { id: 'campaign_paused', label: 'Campaign Paused', icon: 'PauseCircle' },
-          { id: 'campaign_completed', label: 'Campaign Completed', icon: 'CheckCircle' },
-          { id: 'donation_received', label: 'Donation Received', icon: 'DollarSign' },
-          { id: 'goal_reached', label: 'Goal Reached', icon: 'Target' },
-          { id: 'milestone_achieved', label: 'Milestone Achieved', icon: 'Trophy' },
-          { id: 'comment_received', label: 'Comment Received', icon: 'MessageCircle' },
-          { id: 'share_recorded', label: 'Share Recorded', icon: 'Share2' },
-        ],
-      };
-    } catch (error) {
-      winstonLogger.error('❌ Error getting activity filters', {
-        userId,
-        error: error.message,
-      });
-      throw error;
-    }
+  static async getActivityFilters() {
+    return {
+      eventTypes: [
+        { id: 'campaign_activated', label: 'Campaign Activated', icon: 'Rocket' },
+        { id: 'campaign_paused', label: 'Campaign Paused', icon: 'PauseCircle' },
+        { id: 'campaign_completed', label: 'Campaign Completed', icon: 'CheckCircle' },
+        { id: 'donation_received', label: 'Donation Received', icon: 'DollarSign' },
+        { id: 'goal_reached', label: 'Goal Reached', icon: 'Target' },
+        { id: 'milestone_achieved', label: 'Milestone Achieved', icon: 'Trophy' },
+        { id: 'comment_received', label: 'Comment Received', icon: 'MessageCircle' },
+        { id: 'share_recorded', label: 'Share Recorded', icon: 'Share2' },
+      ],
+    };
   }
 }
 

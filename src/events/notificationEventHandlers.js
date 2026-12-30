@@ -119,8 +119,8 @@ function registerNotificationEventHandlers() {
 
   // ── Donations (TransactionService singleton, confirmed only) ──────────────
   const onDonation = (data) => {
-    // Creator: "you received a donation"
-    safe('donation:received', async () => {
+    // The owner already knows when they confirmed it themselves.
+    if (data.confirmed_by_role !== 'creator') safe('donation:received', async () => {
       const [title, donorName] = await Promise.all([
         campaignTitle(data.campaign_id),
         userName(data.supporter_id),
@@ -174,7 +174,13 @@ function registerNotificationEventHandlers() {
       NotificationDispatcher.notify({
         userId: data.creator_id,
         type: prayerTypeToNotification(data.type),
-        data: { campaign_id: data.campaign_id, prayer_id: data.prayer_id, prayer_type: data.type },
+        data: {
+          campaign_id: data.campaign_id,
+          campaign_title: data.campaign_title,
+          actor_name: data.actor_name || undefined,
+          prayer_id: data.prayer_id,
+          prayer_type: data.type,
+        },
         overrides: { channels: ['in_app', 'push'] },
       })
     )
@@ -182,10 +188,11 @@ function registerNotificationEventHandlers() {
 
   EventBus.on('prayer:approved', (data) =>
     safe('prayer:approved', () =>
+      data.supporter_id && data.shown &&
       NotificationDispatcher.notify({
         userId: data.supporter_id,
         type: 'prayer_approved',
-        data: { campaign_id: data.campaign_id, prayer_id: data.prayer_id },
+        data: { campaign_id: data.campaign_id, campaign_title: data.campaign_title, prayer_id: data.prayer_id },
         overrides: { channels: ['in_app', 'push'] },
       })
     )
@@ -193,10 +200,11 @@ function registerNotificationEventHandlers() {
 
   EventBus.on('prayer:rejected', (data) =>
     safe('prayer:rejected', () =>
+      data.supporter_id &&
       NotificationDispatcher.notify({
         userId: data.supporter_id,
         type: 'prayer_rejected',
-        data: { campaign_id: data.campaign_id, prayer_id: data.prayer_id, reason: data.reason },
+        data: { campaign_id: data.campaign_id, campaign_title: data.campaign_title, prayer_id: data.prayer_id, reason: data.reason },
         overrides: { channels: ['in_app'] },
       })
     )

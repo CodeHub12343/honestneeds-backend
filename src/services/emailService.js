@@ -1179,11 +1179,9 @@ function marketingCfg() {
   }
   const fromEmail = process.env.MARKETING_FROM_EMAIL || process.env.FROM_EMAIL || 'news@honestneed.com';
   const fromName = process.env.MARKETING_FROM_NAME || process.env.FROM_NAME || 'HonestNeed';
-  const physicalAddress =
-    process.env.MARKETING_PHYSICAL_ADDRESS ||
-    'HonestNeed, Inc. · 1 Market Street, Suite 100 · San Francisco, CA 94105 · USA';
-  const unsubscribeUrl =
-    process.env.MARKETING_UNSUBSCRIBE_URL || 'https://www.honestneed.com/unsubscribe';
+  // Never invent these: the law asks for a real address and a working way out.
+  const physicalAddress = process.env.MARKETING_PHYSICAL_ADDRESS || '';
+  const unsubscribeUrl = process.env.MARKETING_UNSUBSCRIBE_URL || '';
   return { key, fromEmail, fromName, physicalAddress, unsubscribeUrl };
 }
 
@@ -1331,6 +1329,15 @@ const marketing = {
       locale,
     });
     const htmlWithFooter = `${html}${footer.html}`;
+
+    if (!dry_run && (!cfg.physicalAddress || !cfg.unsubscribeUrl)) {
+      const err = new Error(
+        'Before emailing people, set your postal address (MARKETING_PHYSICAL_ADDRESS) and an unsubscribe page (MARKETING_UNSUBSCRIBE_URL) on the backend.'
+      );
+      err.statusCode = 503;
+      err.code = 'MARKETING_NOT_CONFIGURED';
+      throw err;
+    }
 
     if (dry_run) {
       return {

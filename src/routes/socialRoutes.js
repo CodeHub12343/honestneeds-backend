@@ -11,7 +11,7 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 
 const { authMiddleware } = require('../middleware/authMiddleware');
-const { requireAdmin } = require('../middleware/adminAuth');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 const SocialController = require('../controllers/SocialController');
 
 const router = express.Router();
@@ -47,8 +47,7 @@ router.get('/callback/:provider', SocialController.callback);
 // Admin-only aggregator (phase 1; opens up to creators later).
 router.post(
   '/distribute',
-  authMiddleware,
-  requireAdmin,
+  staff(PERMISSIONS.MARKETING_SEND),
   distributeLimiter,
   SocialController.distribute
 );

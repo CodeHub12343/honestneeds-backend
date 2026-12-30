@@ -8,7 +8,7 @@ const mongoose = require('mongoose');
 
 const tokenBlacklistSchema = new mongoose.Schema(
   {
-    // Token (usually stored as hash for privacy)
+    // A hash of the token, never the token itself
     token: {
       type: String,
       required: true,
@@ -30,8 +30,7 @@ const tokenBlacklistSchema = new mongoose.Schema(
     // When token expires (same as JWT exp time)
     expires_at: {
       type: Date,
-      required: true,
-      index: true,
+      required: true, // indexed below, with the expiry rule
     },
     // Blacklist reason (logout, password_change, account_deletion, etc.)
     reason: {
@@ -107,5 +106,17 @@ tokenBlacklistSchema.statics.clearExpiredTokens = async function clearExpiredTok
 };
 
 const TokenBlacklist = mongoose.model('TokenBlacklist', tokenBlacklistSchema);
+
+// Databases made by an earlier version have this index without its expiry rule,
+// so ended logins were never cleared out. Add the rule to the index they have.
+const addExpiry = () =>
+  mongoose.connection.db
+    .command({ collMod: TokenBlacklist.collection.collectionName, index: { keyPattern: { expires_at: 1 }, expireAfterSeconds: 0 } })
+    .catch((error) => {
+      // 26 and 27: nothing there yet, so the index above is made correctly
+      if (![26, 27].includes(error.code)) console.error('Could not set ended logins to clear out:', error.message);
+    });
+if (mongoose.connection.readyState === 1) addExpiry();
+else mongoose.connection.once('connected', addExpiry);
 
 module.exports = TokenBlacklist;

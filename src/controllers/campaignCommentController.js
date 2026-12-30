@@ -14,6 +14,7 @@
 
 const mongoose = require('mongoose');
 const CampaignComment = require('../models/CampaignComment');
+const { moderationRules } = require('../services/moderationRules');
 const Campaign = require('../models/Campaign');
 const User = require('../models/User');
 const winstonLogger = require('../utils/winstonLogger');
@@ -41,6 +42,19 @@ async function resolveCampaign(idOrCampaignId) {
   }
   return Campaign.findOne({ campaign_id: idOrCampaignId, is_deleted: false });
 }
+
+/** A comment as others may see it. Nobody but its author can tell who wrote an unnamed one. */
+const toPublic = (viewerId) => (comment) => {
+  const c = comment.toObject ? comment.toObject() : comment;
+  const mine = !!viewerId && String(c.user_id) === String(viewerId);
+  const { liked_by, reported_by, ...rest } = c;
+  return {
+    ...rest,
+    user_id: c.is_anonymous && !mine ? undefined : c.user_id,
+    is_creator: c.is_anonymous && !mine ? false : c.is_creator,
+    liked_by_me: !!viewerId && (liked_by || []).some((u) => String(u) === String(viewerId)),
+  };
+};
 
 const CampaignCommentController = {
   /**
@@ -111,13 +125,12 @@ const CampaignCommentController = {
         }
       }
 
-      // Author display info (full_name is a virtual, so derive it from lean fields)
+      // Author display info 
       const user = await User.findById(userId)
         .select('display_name first_name last_name avatar_url')
         .lean();
-      const derivedName =
-        [user?.first_name, user?.last_name].filter(Boolean).join(' ') || user?.display_name;
-      const authorName = is_anonymous ? 'Anonymous' : (derivedName || 'Supporter');
+      // The name they chose for people to see, never their full name instead
+      const authorName = is_anonymous ? 'Anonymous' : (user?.display_name || user?.first_name || 'Supporter');
       const authorAvatar = is_anonymous ? undefined : user?.avatar_url;
 
       const comment = await CampaignComment.create({
@@ -150,7 +163,7 @@ const CampaignCommentController = {
       return res.status(201).json({
         success: true,
         message: 'Comment posted successfully',
-        data: comment,
+        data: toPublic(userId)(comment),
       });
     } catch (error) {
       winstonLogger.error('Campaign comment create error', { error: error.message, stack: error.stack });
@@ -197,12 +210,7 @@ const CampaignCommentController = {
 
       // Attach the current viewer's like state if authenticated
       const viewerId = req.user?.id;
-      const decorated = comments.map((c) => ({
-        ...c,
-        liked_by_me: viewerId ? (c.liked_by || []).some((u) => u.toString() === viewerId.toString()) : false,
-        liked_by: undefined,
-        reported_by: undefined,
-      }));
+      const decorated = comments.map(toPublic(viewerId));
 
       return res.status(200).json({
         success: true,
@@ -244,12 +252,7 @@ const CampaignCommentController = {
       ]);
 
       const viewerId = req.user?.id;
-      const decorated = replies.map((c) => ({
-        ...c,
-        liked_by_me: viewerId ? (c.liked_by || []).some((u) => u.toString() === viewerId.toString()) : false,
-        liked_by: undefined,
-        reported_by: undefined,
-      }));
+      const decorated = replies.map(toPublic(viewerId));
 
       return res.status(200).json({
         success: true,
@@ -300,7 +303,7 @@ const CampaignCommentController = {
       comment.content = content;
       await comment.save();
 
-      return res.status(200).json({ success: true, message: 'Comment updated successfully', data: comment });
+      return res.status(200).json({ success: true, message: 'Comment updated successfully', data: toPublic(userId)(comment) });
     } catch (error) {
       winstonLogger.error('Campaign comment update error', { error: error.message, stack: error.stack });
       return res.status(500).json({ success: false, message: error.message || 'Failed to update comment' });
@@ -421,11 +424,12 @@ const CampaignCommentController = {
       }
 
       comment.reported_by.push(userId);
-      comment.report_count = comment.reported_by.length;
-      // Auto-hide after 5 distinct reports; flag for review at 3
-      if (comment.report_count >= 5) {
+      // Not reported_by.length: staff may have answered earlier reports already.
+      comment.report_count = (comment.report_count || 0) + 1;
+      const limits = await moderationRules();
+      if (comment.report_count >= limits.comment_report_hide_threshold) {
         comment.status = 'hidden';
-      } else if (comment.report_count >= 3) {
+      } else if (comment.report_count >= limits.comment_report_flag_threshold) {
         comment.status = 'flagged';
       }
       await comment.save();

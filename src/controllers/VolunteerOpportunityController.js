@@ -6,7 +6,7 @@
  */
 
 const VolunteerOpportunityService = require('../services/VolunteerOpportunityService');
-const { validateOpportunityCreate, validateApplication } = require('../validators/businessValidators');
+const { validateOpportunityCreate, validateOpportunityUpdate, validateApplication } = require('../validators/businessValidators');
 
 function badRequest(res, error) {
   return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: error } });
@@ -27,6 +27,8 @@ exports.create = async (req, res, next) => {
 
 exports.update = async (req, res, next) => {
   try {
+    const check = validateOpportunityUpdate(req.body);
+    if (!check.valid) return badRequest(res, check.error);
     const data = await VolunteerOpportunityService.update(req.user.id, req.params.opportunityId, req.body);
     res.status(200).json({ success: true, data });
   } catch (error) {
@@ -84,7 +86,7 @@ exports.reviewApplication = async (req, res, next) => {
       req.user.id,
       req.params.applicationId,
       req.body.decision,
-      req.body.note || null
+      typeof req.body.note === 'string' ? req.body.note.trim().slice(0, 1000) || null : null
     );
     res.status(200).json({ success: true, data });
   } catch (error) {
@@ -125,7 +127,7 @@ exports.browse = async (req, res, next) => {
 
 exports.getById = async (req, res, next) => {
   try {
-    const data = await VolunteerOpportunityService.getById(req.params.opportunityId);
+    const data = await VolunteerOpportunityService.getById(req.params.opportunityId, req.user?.id);
     res.status(200).json({ success: true, data });
   } catch (error) {
     next(error);

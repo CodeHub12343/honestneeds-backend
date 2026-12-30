@@ -25,6 +25,7 @@
  */
 
 const router = require('express').Router();
+const rateLimit = require('express-rate-limit');
 const messageController = require('../controllers/MessageController');
 const { authMiddleware } = require('../middleware/authMiddleware');
 const { createUploadMiddleware } = require('../middleware/uploadMiddleware');
@@ -37,6 +38,19 @@ const messageAttachmentUpload = createUploadMiddleware({
 
 // All messaging endpoints require an authenticated user
 router.use(authMiddleware);
+
+const limit = (windowMs, max, message) =>
+  rateLimit({
+    windowMs,
+    max,
+    statusCode: 429,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => req.user.userId,
+    message: { success: false, error: { code: 'TOO_MANY_MESSAGES', message } },
+  });
+const sendLimit = limit(60 * 1000, 30, 'You’re sending messages very quickly. Wait a minute, then try again');
+const startLimit = limit(60 * 60 * 1000, 40, 'You’ve started a lot of conversations. Try again in an hour');
 
 /**
  * @route   GET /api/messages/unread-count
@@ -59,7 +73,7 @@ router.post('/attachments', messageAttachmentUpload, messageController.uploadAtt
  * @access  Private
  * @body    { recipient_id, context_type?, campaign_id?, subject?, body?, attachments? }
  */
-router.post('/conversations', messageController.startConversation);
+router.post('/conversations', startLimit, messageController.startConversation);
 
 /**
  * @route   GET /api/messages/conversations
@@ -90,7 +104,7 @@ router.get('/conversations/:id/messages', messageController.listMessages);
  * @access  Private (participant only)
  * @body    { body?, attachments? }  (at least one required)
  */
-router.post('/conversations/:id/messages', messageController.sendMessage);
+router.post('/conversations/:id/messages', sendLimit, messageController.sendMessage);
 
 /**
  * @route   PATCH /api/messages/conversations/:id/read

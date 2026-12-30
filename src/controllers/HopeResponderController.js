@@ -8,7 +8,7 @@
 const HopeResponderService = require('../services/HopeResponderService');
 
 function isAdmin(req) {
-  return req.user && req.user.role === 'admin';
+  return !!req.user?.roles?.includes('admin');
 }
 
 // ── Responder enrollment ─────────────────────────────────────────
@@ -52,7 +52,7 @@ exports.createRequest = async (req, res, next) => {
     if (missing.length) {
       return res.status(400).json({
         success: false,
-        error: { code: 'VALIDATION_ERROR', message: `Missing required fields: ${missing.join(', ')}` },
+        error: { code: 'VALIDATION_ERROR', message: { title: 'Say what you need in a few words', description: 'Tell people a little more about what you need', category: 'Choose the kind of help' }[missing[0]] },
       });
     }
     const data = await HopeResponderService.createRequest(req.user.id, req.body);
@@ -64,7 +64,7 @@ exports.createRequest = async (req, res, next) => {
 
 exports.browseRequests = async (req, res, next) => {
   try {
-    const data = await HopeResponderService.browseRequests(req.query, req.user?.id || null);
+    const data = await HopeResponderService.browseRequests(req.query, req.user.id, isAdmin(req));
     res.status(200).json({ success: true, ...data });
   } catch (error) {
     next(error);
@@ -74,8 +74,8 @@ exports.browseRequests = async (req, res, next) => {
 exports.listMyRequests = async (req, res, next) => {
   try {
     const data = await HopeResponderService.listMyRequests(req.user.id, {
-      page: parseInt(req.query.page, 10) || 1,
-      limit: parseInt(req.query.limit, 10) || 20,
+      page: Math.max(1, parseInt(req.query.page, 10) || 1),
+      limit: Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20)),
       status: req.query.status,
     });
     res.status(200).json({ success: true, ...data });
@@ -86,7 +86,7 @@ exports.listMyRequests = async (req, res, next) => {
 
 exports.getRequestById = async (req, res, next) => {
   try {
-    const data = await HopeResponderService.getRequestById(req.params.requestId);
+    const data = await HopeResponderService.getRequestById(req.params.requestId, req.user.id, isAdmin(req));
     res.status(200).json({ success: true, data });
   } catch (error) {
     next(error);

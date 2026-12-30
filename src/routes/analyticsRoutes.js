@@ -19,7 +19,8 @@
 
 const express = require('express');
 const router = express.Router();
-const { authenticate, authorize } = require('../middleware/authMiddleware');
+const { authenticate } = require('../middleware/authMiddleware');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 const analyticsController = require('../controllers/analyticsController');
 
 // ============================================
@@ -330,7 +331,7 @@ router.get('/trending', analyticsController.getTrendingCampaigns);
  *   }
  * }
  */
-router.get('/user-activity', authenticate, authorize('admin'), analyticsController.getUserActivity);
+router.get('/user-activity', staff(PERMISSIONS.ANALYTICS_VIEW), analyticsController.getUserActivity);
 
 /**
  * GET /api/analytics/export
@@ -365,7 +366,7 @@ router.get('/user-activity', authenticate, authorize('admin'), analyticsControll
  *   "timestamp": "2026-04-04T10:00:00Z"
  * }
  */
-router.get('/export', authenticate, authorize('admin'), analyticsController.exportAnalytics);
+router.get('/export', staff(PERMISSIONS.ANALYTICS_VIEW), analyticsController.exportAnalytics);
 
 // ============================================
 // PLATFORM ANALYTICS ROUTES
@@ -515,7 +516,7 @@ router.get('/donation-trends', analyticsController.getDonationTrends);
  *   }
  * }
  */
-router.get('/revenue', authenticate, authorize('admin'), analyticsController.getRevenue);
+router.get('/revenue', staff(PERMISSIONS.FINANCE_VIEW), analyticsController.getRevenue);
 
 // ============================================
 // ADVANCED ANALYTICS ROUTES (PRD §3.10)

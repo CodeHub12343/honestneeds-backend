@@ -3,6 +3,7 @@
  * Tracks social sharing activity and share rewards
  */
 
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 // Share Record Schema
@@ -118,6 +119,8 @@ const shareRecordSchema = new mongoose.Schema(
       default: null,
     },
 
+    fraud_flag: { type: Boolean, default: false },
+    fraud_reason: { type: String, default: null },
     rejection_reason: {
       type: String,
       default: null,
@@ -169,7 +172,7 @@ const shareRecordSchema = new mongoose.Schema(
     },
 
     ip_address: {
-      type: String,
+      type: String, set: hideAddress,
       default: null,
       index: true,
     },
@@ -260,7 +263,7 @@ const shareRecordSchema = new mongoose.Schema(
           ref: 'User',
           default: null,
         },
-        ip_address: String,
+        ip_address: { type: String, set: hideAddress },
         user_agent: String,
         metadata: mongoose.Schema.Types.Mixed, // Any additional context
         recorded_at: {

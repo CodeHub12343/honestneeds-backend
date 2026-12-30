@@ -4,7 +4,9 @@
  */
 
 const mongoose = require('mongoose');
+const dropOldIndex = require('../utils/dropOldIndex');
 const { hashPassword, verifyPassword } = require('../utils/passwordUtils');
+const { forgetSessions } = require('../utils/session');
 
 const userSchema = new mongoose.Schema(
   {
@@ -174,6 +176,11 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    // Logins older than this are over, wherever they are (see utils/session.js)
+    sessions_valid_after: {
+      type: Date,
+      default: null,
+    },
     stripe_customer_id: {
       type: String,
       default: null,
@@ -247,6 +254,10 @@ const userSchema = new mongoose.Schema(
       default: null,
     },
     // Account suspension/blocking
+    // Set when an admin stops someone from sending prayers
+    prayer_blocked: { type: Boolean, default: false },
+    prayer_block_reason: { type: String, default: null },
+    prayer_block_until: { type: Date, default: null },
     blocked: {
       type: Boolean,
       default: false,
@@ -371,7 +382,8 @@ const userSchema = new mongoose.Schema(
       show_activity_feed: { type: Boolean, default: true },
       show_stats: { type: Boolean, default: true },
       show_donations: { type: Boolean, default: false },
-      show_location: { type: Boolean, default: true },
+      // Off until they choose to show it: some members need to stay hard to find
+      show_location: { type: Boolean, default: false },
     },
 
     // ── Feature spotlights the user has dismissed ─────────────────────
@@ -490,7 +502,8 @@ userSchema.index({ blocked: 1, created_at: -1 }); // For blocked user lists
 
 // Password reset token indexes for efficient lookups
 userSchema.index({ password_reset_token: 1, password_reset_expires: 1 }, { sparse: true }); // For verifying reset tokens
-userSchema.index({ password_reset_expires: 1 }, { sparse: true, expireAfterSeconds: 86400 }); // Auto-clean expired tokens after 24h
+// Never put expireAfterSeconds on this collection: MongoDB deletes the whole record,
+// so an unused password reset would delete the member's account.
 
 /**
  * Virtual: is_active
@@ -520,10 +533,24 @@ userSchema.pre('save', async function preSave(next) {
     const hashedPassword = await hashPassword(this.password_hash);
     this.password_hash = hashedPassword;
 
+    // A new password ends every earlier login. Tokens count in whole seconds.
+    if (!this.isNew) this.sessions_valid_after = new Date(Math.floor(Date.now() / 1000) * 1000);
+
     next();
   } catch (error) {
     next(error);
   }
+});
+
+// Open logins must notice at once when an account is closed, suspended, given
+// another role or a new password.
+userSchema.pre('save', function noteAccountChange(next) {
+  this.$locals.sessionsChanged =
+    !this.isNew && ['blocked', 'deleted_at', 'role', 'sessions_valid_after'].some((field) => this.isModified(field));
+  next();
+});
+userSchema.post('save', function applyAccountChange(user) {
+  if (user.$locals.sessionsChanged) forgetSessions(user._id);
 });
 
 /**
@@ -554,6 +581,7 @@ userSchema.methods.toJSON = function toJSON() {
   delete user.verification_token_expires;
   delete user.password_reset_token;
   delete user.password_reset_expires;
+  delete user.sessions_valid_after;
   delete user.phone_verification;
 
   // Veteran profile — strip the fields that are always private, regardless of
@@ -582,6 +610,7 @@ userSchema.methods.toSelfJSON = function toSelfJSON() {
   delete user.verification_token_expires;
   delete user.password_reset_token;
   delete user.password_reset_expires;
+  delete user.sessions_valid_after;
   delete user.phone_verification;
   // Even on self we drop the raw asset URL — it's a signed Cloudinary read
   // the controller should re-sign if the user wants to view it.
@@ -766,7 +795,8 @@ userSchema.methods.getCompletionChecklist = function getCompletionChecklist() {
  */
 userSchema.statics.isUsernameAvailable = async function isUsernameAvailable(username, excludeUserId = null) {
   if (!username) return false;
-  const query = { username: username.toLowerCase().trim(), deleted_at: null };
+  // Closed accounts count too: they keep their name in case they're reopened.
+  const query = { username: username.toLowerCase().trim() };
   if (excludeUserId) {
     query._id = { $ne: excludeUserId };
   }
@@ -781,5 +811,8 @@ userSchema.index({ 'stats.shares_recorded': -1 });
 userSchema.index({ 'stats.referral_count': -1 });
 
 const User = mongoose.model('User', userSchema);
+
+// Remove the rule that did exactly that from databases that still have it.
+dropOldIndex(User, 'password_reset_expires_1');
 
 module.exports = User;

@@ -34,7 +34,7 @@ function handleError(res, error, context) {
 
   return res.status(500).json({
     success: false,
-    error: { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred' },
+    error: { code: 'INTERNAL_ERROR', message: 'Something went wrong. Try again in a moment' },
   });
 }
 
@@ -54,7 +54,7 @@ exports.startConversation = async (req, res) => {
     if (!success) {
       return res.status(400).json({
         success: false,
-        error: { code: 'VALIDATION_ERROR', message: 'Validation failed', details: errors },
+        error: { code: 'VALIDATION_ERROR', message: errors[0].message, details: errors },
       });
     }
 
@@ -78,6 +78,9 @@ exports.startConversation = async (req, res) => {
         attachments: value.attachments,
       });
     }
+
+    await conversation.populate('participants', 'display_name avatar_url role blocked deleted_at');
+    await conversation.populate('campaign_id', 'title');
 
     return res.status(created ? 201 : 200).json({
       success: true,
@@ -110,7 +113,7 @@ exports.listConversations = async (req, res) => {
     if (!success) {
       return res.status(400).json({
         success: false,
-        error: { code: 'VALIDATION_ERROR', message: 'Validation failed', details: errors },
+        error: { code: 'VALIDATION_ERROR', message: errors[0].message, details: errors },
       });
     }
 
@@ -145,7 +148,7 @@ exports.getConversation = async (req, res) => {
       userId
     );
 
-    await conversation.populate('participants', 'display_name avatar_url role');
+    await conversation.populate('participants', 'display_name avatar_url role blocked deleted_at');
     await conversation.populate('campaign_id', 'title');
 
     return res.status(200).json({
@@ -172,7 +175,7 @@ exports.listMessages = async (req, res) => {
     if (!success) {
       return res.status(400).json({
         success: false,
-        error: { code: 'VALIDATION_ERROR', message: 'Validation failed', details: errors },
+        error: { code: 'VALIDATION_ERROR', message: errors[0].message, details: errors },
       });
     }
 
@@ -214,7 +217,7 @@ exports.sendMessage = async (req, res) => {
     if (!success) {
       return res.status(400).json({
         success: false,
-        error: { code: 'VALIDATION_ERROR', message: 'Validation failed', details: errors },
+        error: { code: 'VALIDATION_ERROR', message: errors[0].message, details: errors },
       });
     }
 
@@ -279,7 +282,7 @@ exports.editMessage = async (req, res) => {
     if (!success) {
       return res.status(400).json({
         success: false,
-        error: { code: 'VALIDATION_ERROR', message: 'Validation failed', details: errors },
+        error: { code: 'VALIDATION_ERROR', message: errors[0].message, details: errors },
       });
     }
 
@@ -445,7 +448,7 @@ exports.uploadAttachment = async (req, res) => {
     if (!req.file || !req.file.image_url) {
       return res.status(400).json({
         success: false,
-        error: { code: 'NO_FILE', message: 'No file uploaded (expected field "image")' },
+        error: { code: 'NO_FILE', message: 'Choose a photo to send' },
       });
     }
 

@@ -87,9 +87,10 @@ const CampaignEngagementController = {
       const meters = [];
 
       // Funding meters (one per fundraising goal)
+      const raised = campaign.metrics?.total_donation_amount || 0;
       (campaign.goals || []).forEach((g) => {
         if (g.goal_type === 'fundraising') {
-          const current = g.current_amount || 0;
+          const current = raised;
           const target = g.target_amount || 0;
           meters.push({
             type: 'funding',
@@ -102,7 +103,7 @@ const CampaignEngagementController = {
             percentage: target > 0 ? Math.min(100, Math.round((current / target) * 100)) : 0,
           });
         } else if (g.goal_type === 'sharing_reach' || g.goal_type === 'resource_collection') {
-          const current = g.current_amount || 0;
+          const current = g.goal_type === 'sharing_reach' ? campaign.share_count || 0 : g.current_amount || 0;
           const target = g.target_amount || 0;
           meters.push({
             type: g.goal_type === 'sharing_reach' ? 'sharing' : 'resource',
@@ -282,7 +283,7 @@ const CampaignEngagementController = {
         url: parsed.url,
         provider: parsed.provider,
         embed_url: parsed.embed_url,
-        thumbnail_url: req.body.thumbnail_url || parsed.thumbnail_url,
+        thumbnail_url: /^https:\/\/[^\s"'<>]{1,1000}$/.test(req.body.thumbnail_url || '') ? req.body.thumbnail_url : parsed.thumbnail_url,
         public_id: req.body.public_id || undefined,
         duration_seconds:
           req.body.duration_seconds != null ? Math.max(0, parseInt(req.body.duration_seconds) || 0) : undefined,
@@ -403,9 +404,7 @@ const CampaignEngagementController = {
         data: {
           campaign_id: campaign.campaign_id,
           total_donors: campaign.total_donors || 0,
-          total_raised_cents: (campaign.goals || [])
-            .filter((g) => g.goal_type === 'fundraising')
-            .reduce((s, g) => s + (g.current_amount || 0), 0),
+          total_raised_cents: campaign.metrics?.total_donation_amount || 0,
           feed: trimmed,
         },
       });
@@ -505,7 +504,7 @@ const CampaignEngagementController = {
       if (req.body.total_budget_dollars != null) {
         const dollars = parseFloat(req.body.total_budget_dollars);
         if (isNaN(dollars) || dollars < 0 || dollars > 1000000) {
-          return res.status(400).json({ success: false, message: 'total_budget_dollars must be between $0 and $1,000,000' });
+          return res.status(400).json({ success: false, message: 'Set a budget between $0 and $1,000,000.' });
         }
         const newTotalCents = Math.round(dollars * 100);
         updates['share_config.total_budget'] = newTotalCents;
@@ -519,7 +518,7 @@ const CampaignEngagementController = {
       if (req.body.amount_per_share_dollars != null) {
         const dollars = parseFloat(req.body.amount_per_share_dollars);
         if (isNaN(dollars) || dollars < 0.1 || dollars > 100) {
-          return res.status(400).json({ success: false, message: 'amount_per_share_dollars must be between $0.10 and $100' });
+          return res.status(400).json({ success: false, message: 'Set a reward between $0.10 and $100.' });
         }
         effectivePerShare = Math.round(dollars * 100);
         updates['share_config.amount_per_share'] = effectivePerShare;
@@ -535,17 +534,19 @@ const CampaignEngagementController = {
             success: false,
             code: 'PAYOUT_CONSENT_REQUIRED',
             message:
-              'You must accept the agreement to pay sharers directly (payout_consent) before activating Share-to-Earn.',
+              'Agree to pay sharers yourself before you turn rewards on.',
           });
         }
         if (wantActive && (effectiveRemaining < effectivePerShare || effectivePerShare <= 0)) {
           return res.status(400).json({
             success: false,
             message:
-              'Cannot activate paid sharing: your reward budget cannot cover a single reward. Increase the budget first.',
+              'Your budget doesn’t cover one reward yet. Add to it first.',
           });
         }
         updates['share_config.is_paid_sharing_active'] = wantActive;
+        // Their choice now, so a returned gift must not switch it back on.
+        updates['share_config.paused_by_budget'] = false;
       }
 
       if (Array.isArray(req.body.share_channels)) {
@@ -560,6 +561,29 @@ const CampaignEngagementController = {
       updates['share_config.config_updated_by'] = userId;
 
       await Campaign.updateOne({ _id: campaign._id }, { $set: updates });
+      if (req.body.total_budget_dollars != null) {
+        // Work out what's left from the live figures, so a reward earned while
+        // the owner was typing still counts.
+        await Campaign.updateOne({ _id: campaign._id }, [
+          {
+            $set: {
+              'share_config.committed_budget_remaining': {
+                $max: [0, { $subtract: ['$share_config.total_budget', { $ifNull: ['$share_config.committed_total', 0] }] }],
+              },
+            },
+          },
+        ]);
+        // Rewards that only stopped because the money ran out start again.
+        await Campaign.updateOne(
+          {
+            _id: campaign._id,
+            'share_config.paused_by_budget': true,
+            'share_config.amount_per_share': { $gt: 0 },
+            $expr: { $gte: ['$share_config.committed_budget_remaining', '$share_config.amount_per_share'] },
+          },
+          { $set: { 'share_config.is_paid_sharing_active': true, 'share_config.paused_by_budget': false } }
+        );
+      }
       const refreshed = await Campaign.findById(campaign._id).select('share_config').lean();
 
       return res.status(200).json({
@@ -569,7 +593,7 @@ const CampaignEngagementController = {
       });
     } catch (error) {
       winstonLogger.error('updateShareBudget error', { error: error.message, stack: error.stack });
-      return res.status(500).json({ success: false, message: error.message || 'Failed to update share budget' });
+      return res.status(500).json({ success: false, message: 'That didn’t save. Try again in a moment.' });
     }
   },
 };

@@ -1,8 +1,11 @@
 const express = require('express')
 const AdminPrayerController = require('../controllers/AdminPrayerController')
-const { authenticate, authorize } = require('../middleware/authMiddleware')
+const { staff, PERMISSIONS } = require('../middleware/staff')
 
 const router = express.Router()
+const chain = (steps) => express.Router({ mergeParams: true }).use(...steps)
+const look = chain(staff(PERMISSIONS.CONTENT_MODERATION_VIEW))
+const act = chain(staff(PERMISSIONS.CONTENT_MODERATION_ACT))
 
 /**
  * Admin Prayer Routes
@@ -11,8 +14,7 @@ const router = express.Router()
  */
 
 // Middleware: Apply authentication and admin check to all routes
-router.use(authenticate)
-router.use(authorize(['admin']))
+router.use((req, res, next) => (req.method === 'GET' ? look : act)(req, res, next))
 
 /**
  * MODERATION QUEUE ENDPOINTS

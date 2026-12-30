@@ -96,7 +96,7 @@ class ShareConfigService {
         if (timeSinceLastUpdate < CONFIG_UPDATE_RATE_LIMIT_WINDOW) {
           throw {
             code: 'CONFIG_UPDATE_RATE_LIMITED',
-            message: `Configuration can only be updated once per hour. Try again in ${Math.ceil((CONFIG_UPDATE_RATE_LIMIT_WINDOW - timeSinceLastUpdate) / 1000)} seconds`,
+            message: 'You can change this once an hour. Try again a little later.',
             statusCode: 429,
           };
         }
@@ -381,6 +381,7 @@ class ShareConfigService {
       // Persist the derived liability counter so subsequent reads are consistent.
       campaign.share_config.committed_budget_remaining = committedRemaining;
       campaign.share_config.is_paid_sharing_active = true;
+      campaign.share_config.paused_by_budget = false;
       campaign.share_config.last_config_update = new Date();
       await campaign.save();
 
@@ -431,6 +432,7 @@ class ShareConfigService {
       }
 
       campaign.share_config.is_paid_sharing_active = false;
+      campaign.share_config.paused_by_budget = false;
       campaign.share_config.last_config_update = new Date();
       await campaign.save();
 

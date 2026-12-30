@@ -18,6 +18,7 @@ const FeatureSpotlight = require('../models/FeatureSpotlight');
 const User = require('../models/User');
 
 const NEW_USER_DAYS = 14;
+const EDITABLE = ['title', 'subtitle', 'body', 'href', 'cta_label', 'icon', 'accent', 'audience', 'surfaces', 'priority', 'active', 'is_new_until', 'starts_at', 'ends_at'];
 
 function matchesAudience(spotlight, ctx) {
   const a = spotlight.audience;
@@ -45,7 +46,7 @@ async function buildContext({ userId }) {
   }
   const user = await User.findById(userId)
     .select({
-      createdAt: 1,
+      created_at: 1,
       dismissed_spotlights: 1,
       'veteran_profile.is_veteran': 1,
       is_volunteer: 1,
@@ -63,10 +64,10 @@ async function buildContext({ userId }) {
     };
   }
   const [hasCampaign] = await Promise.all([
-    Campaign.exists({ creator_id: userId, deleted_at: null }),
+    Campaign.exists({ creator_id: userId, is_deleted: { $ne: true } }),
   ]);
-  const ageDays = user.createdAt
-    ? (Date.now() - new Date(user.createdAt).getTime()) / 86400000
+  const ageDays = user.created_at
+    ? (Date.now() - new Date(user.created_at).getTime()) / 86400000
     : 0;
   return {
     authenticated: true,
@@ -145,15 +146,23 @@ class FeatureSpotlightService {
       err.code = 'KEY_REQUIRED';
       throw err;
     }
-    const update = { ...patch, updated_by: adminId };
-    const row = await FeatureSpotlight.findOneAndUpdate(
-      { key },
-      {
-        $set: update,
-        $setOnInsert: { key, created_by: adminId },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    const update = { updated_by: adminId };
+    for (const field of EDITABLE) if (patch[field] !== undefined) update[field] = patch[field];
+    if (update.href !== undefined && !/^(\/(?!\/)|https?:\/\/)/.test(String(update.href))) {
+      const err = new Error('The link should start with / for a page here, or https:// for another site');
+      err.statusCode = 400;
+      err.code = 'INVALID_LINK';
+      throw err;
+    }
+    // Checked the same way whether it is new or changed.
+    const row = (await FeatureSpotlight.findOne({ key })) || new FeatureSpotlight({ key, created_by: adminId });
+    row.set(update);
+    await row.save().catch((error) => {
+      if (error.name !== 'ValidationError') throw error;
+      const missing = Object.keys(error.errors)[0];
+      const plain = { title: 'Write a title, up to 80 letters', subtitle: 'Write a line about it, up to 200 letters', href: 'Add a link' }[missing];
+      throw Object.assign(new Error(plain || 'Something isn’t filled in right'), { statusCode: 400, code: 'INVALID_INPUT' });
+    });
     return row;
   }
 

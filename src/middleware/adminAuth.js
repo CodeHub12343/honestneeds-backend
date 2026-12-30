@@ -33,7 +33,8 @@ async function requireAdmin(req, res, next) {
     }
 
     const user = await User.findById(req.user.userId).select(
-      '+admin_roles role blocked deleted_at email display_name'
+      // No "+" before admin_roles: Mongoose then leaves it out, and no roles means full access.
+      'admin_roles role blocked deleted_at email display_name'
     );
 
     if (!user || user.deleted_at) {
@@ -80,7 +81,7 @@ async function requireAdmin(req, res, next) {
  * Enforces a single granular permission. Must run AFTER requireAdmin.
  * @param {string} permission - one of config/adminRoles PERMISSIONS values
  */
-function requirePermission(permission) {
+function requirePermission(...permissions) {
   return (req, res, next) => {
     if (!req.adminPermissions) {
       const err = new Error('Admin context missing (requireAdmin must run first)');
@@ -89,17 +90,17 @@ function requirePermission(permission) {
       return next(err);
     }
 
-    if (!hasPermission(req.adminPermissions, permission)) {
+    if (!permissions.some((permission) => hasPermission(req.adminPermissions, permission))) {
       logger.warn('Admin permission denied', {
         userId: req.user?.userId,
         adminRoles: req.adminUser?.admin_roles,
-        required: permission,
+        required: permissions,
         path: req.path,
       });
       const err = new Error('You do not have permission to perform this action');
       err.statusCode = 403;
       err.code = 'INSUFFICIENT_PERMISSIONS';
-      err.requiredPermission = permission;
+      err.requiredPermission = permissions[0];
       return next(err);
     }
 

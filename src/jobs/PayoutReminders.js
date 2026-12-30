@@ -75,10 +75,9 @@ class PayoutRemindersJob {
               type: 'payout_cancelled',
               data: { campaign_id: cw.campaign_id, withdrawal_id: w.withdrawal_id },
               overrides: {
-                title: 'Payout claim cancelled',
-                message: `Your $${(cw.amount_cents / 100).toFixed(2)} claim for "${camp.title}" was auto-cancelled after ${AUTOCANCEL} days unpaid. That balance is available to claim again.`,
+                title: 'Your request has closed',
+                message: `“${camp.title}” didn’t pay your $${(cw.amount_cents / 100).toFixed(2)} within ${AUTOCANCEL} days. You can ask for it again.`,
                 action_url: '/dashboard/share-rewards',
-                icon_emoji: '⚠️',
                 color: 'warning',
               },
             });
@@ -100,10 +99,9 @@ class PayoutRemindersJob {
                 type: 'payout_reminder',
                 data: { campaign_id: cw.campaign_id, withdrawal_id: w.withdrawal_id },
                 overrides: {
-                  title: '⏰ Sharer payout pending',
-                  message: `A sharer is still waiting on $${(cw.amount_cents / 100).toFixed(2)} for "${camp.title}" (${Math.floor(ageDays)} days). Pay them and mark it paid.`,
-                  action_url: '/sharers-payouts',
-                  icon_emoji: '⏰',
+                  title: 'Someone is still waiting to be paid',
+                  message: `They asked for $${(cw.amount_cents / 100).toFixed(2)} for sharing “${camp.title}” ${Math.floor(ageDays)} days ago. Pay them directly, then mark it paid.`,
+                  action_url: `/sharers-payouts/${cw.campaign_id}`,
                   color: 'warning',
                 },
               });

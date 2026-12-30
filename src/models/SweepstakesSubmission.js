@@ -122,7 +122,6 @@ const sweepstakesSubmissionSchema = new mongoose.Schema(
     updatedAt: {
       type: Date,
       default: Date.now,
-      index: true,
     },
     submittedAt: {
       type: Date, // When final submission locked in for drawing

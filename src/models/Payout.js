@@ -81,7 +81,6 @@ const payoutSchema = new mongoose.Schema(
     // Stripe Connect
     stripe_transfer_id: {
       type: String,
-      sparse: true,
       // Stripe transfer ID if paid via Stripe
     },
 
@@ -94,7 +93,6 @@ const payoutSchema = new mongoose.Schema(
     // PayPal
     paypal_transaction_id: {
       type: String,
-      sparse: true,
       // PayPal payout transaction ID
     },
 
@@ -157,8 +155,6 @@ const payoutSchema = new mongoose.Schema(
 
     next_retry_at: {
       type: Date,
-      sparse: true,
-      index: true,
       // When to retry if payout failed
     },
 

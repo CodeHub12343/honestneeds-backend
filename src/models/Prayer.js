@@ -1,3 +1,4 @@
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 const prayerSchema = new mongoose.Schema({
@@ -80,6 +81,9 @@ const prayerSchema = new mongoose.Schema({
     index: true,
   },
 
+  /** Where the recording is kept, so it can be removed with the prayer. */
+  cloudinary_public_id: { type: String },
+
   visibility: {
     type: String,
     enum: ['public', 'private', 'creator_only'],
@@ -88,6 +92,13 @@ const prayerSchema = new mongoose.Schema({
   },
 
   // Moderation
+  // Who reviewed it and why
+  approved_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  rejected_by: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  rejection_reason: { type: String, default: null },
+  flag_reason: { type: String, default: null },
+  flagged_at: { type: Date, default: null },
+
   status: {
     type: String,
     enum: ['submitted', 'approved', 'rejected', 'flagged'],
@@ -140,7 +151,7 @@ const prayerSchema = new mongoose.Schema({
   // Metadata
   ip_address: {
     // For spam detection
-    type: String,
+    type: String, set: hideAddress,
     sparse: true,
   },
 
@@ -153,7 +164,6 @@ const prayerSchema = new mongoose.Schema({
   created_at: {
     type: Date,
     default: Date.now,
-    index: true,
   },
 
   approved_at: {
@@ -222,20 +232,6 @@ prayerSchema.pre('save', function (next) {
 });
 
 // Middleware - Auto-flag if report count reaches threshold
-prayerSchema.pre('save', function (next) {
-  if (!this.isModified('report_count')) return next();
-
-  if (this.report_count >= 3 && this.status !== 'flagged') {
-    this.status = 'flagged';
-    this.flagged_reason = 'user_reported';
-  }
-
-  if (this.report_count >= 5 && this.visibility !== 'private') {
-    this.visibility = 'private';
-  }
-
-  next();
-});
 
 // Note: .lean() is a built-in Mongoose method - no need to redefine it
 

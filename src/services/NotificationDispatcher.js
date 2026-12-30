@@ -109,7 +109,8 @@ class NotificationDispatcher {
       channels = channels.filter((ch) => this.channelEnabled(prefs, ch));
 
       // Quiet hours: keep in_app, defer email/push (sent as in-app only now).
-      if (this.inQuietHours(prefs)) {
+      const quiet = this.inQuietHours(prefs);
+      if (quiet) {
         channels = channels.filter((ch) => ch === 'in_app');
       }
 
@@ -141,6 +142,11 @@ class NotificationDispatcher {
             color,
           });
           deliveredChannels.push('in_app');
+          // One notice per conversation (or similar): the newest takes the place of older
+          // ones. Only older, so two arriving together can't remove each other.
+          if (overrides.replaces) {
+            await Notification.deleteMany({ ...overrides.replaces, user_id: userId, type, read: false, _id: { $lt: notification._id } });
+          }
         } catch (err) {
           winstonLogger.error('NotificationDispatcher: failed to persist notification', {
             userId: String(userId),
@@ -161,6 +167,7 @@ class NotificationDispatcher {
           color,
           action_url,
           data: builtData,
+          quiet,
         });
       }
 
@@ -247,13 +254,24 @@ class NotificationDispatcher {
     return !!(c && c.enabled);
   }
 
+  /** Minutes past midnight where the person lives, not where the server is. */
+  static minutesNow(timeZone) {
+    let clock;
+    try {
+      clock = new Intl.DateTimeFormat('en-GB', { timeZone: timeZone || 'UTC', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    } catch (_) {
+      clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    }
+    const [h, m] = clock.format(new Date()).split(':').map(Number);
+    return h * 60 + m;
+  }
+
   /** Quiet-hours check (HH:MM window, optional overnight wrap). */
   static inQuietHours(prefs) {
     try {
       const dnd = prefs && prefs.do_not_disturb;
       if (!dnd || !dnd.enabled) return false;
-      const now = new Date();
-      const mins = now.getHours() * 60 + now.getMinutes();
+      const mins = this.minutesNow(dnd.timezone);
       const [sh, sm] = String(dnd.start_time || '22:00').split(':').map(Number);
       const [eh, em] = String(dnd.end_time || '08:00').split(':').map(Number);
       const start = sh * 60 + sm;
@@ -310,12 +328,13 @@ class NotificationDispatcher {
           color: payload.color,
           action_url: payload.action_url,
           data: payload.data,
+          // In quiet hours it joins the list without a pop-up or a sound.
+          quiet: payload.quiet || undefined,
           read: false,
           created_at: n ? n.created_at : new Date(),
         },
       });
       // Lightweight signal so clients can re-fetch the unread badge.
-      wsService.notifyUser(String(userId), { type: 'unread_count' }, { queueIfOffline: false });
     } catch (err) {
       winstonLogger.warn('NotificationDispatcher: realtime push failed (non-fatal)', {
         userId: String(userId),
@@ -356,18 +375,27 @@ class NotificationDispatcher {
 
   /** Minimal branded HTML fallback for types without a dedicated email template. */
   static defaultEmailHtml(name, base) {
+    const site = String(process.env.FRONTEND_URL || '').split(',')[0].trim().replace(/\/+$/, '');
+    const link = /^https?:\/\//.test(base.action_url || '')
+      ? base.action_url
+      : /^\/(?!\/)/.test(base.action_url || '') && site
+        ? site + base.action_url
+        : '';
+    // Names and notes come from members, so they must never be read as HTML.
+    const safe = (text) =>
+      String(text ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
     const cta =
-      base.action_url && /^https?:\/\//.test(base.action_url)
-        ? `<p><a href="${base.action_url}" style="display:inline-block;padding:10px 18px;background:#1d4ed8;color:#fff;border-radius:6px;text-decoration:none">View</a></p>`
+      link
+        ? `<p><a href="${safe(link)}" style="display:inline-block;padding:12px 22px;background:#0b5e3f;color:#fff;border-radius:999px;text-decoration:none;font-weight:600">Open Honest Need</a></p>`
         : '';
     return `
       <div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:0 auto;color:#111">
-        <h2 style="margin:0 0 12px">${base.title}</h2>
-        <p style="margin:0 0 8px">Hi ${name || 'there'},</p>
-        <p style="margin:0 0 16px;line-height:1.5">${base.message}</p>
+        <h2 style="margin:0 0 12px">${safe(base.title)}</h2>
+        <p style="margin:0 0 8px">Hi ${safe(name || 'there')},</p>
+        <p style="margin:0 0 16px;line-height:1.5">${safe(base.message)}</p>
         ${cta}
         <hr style="border:none;border-top:1px solid #eee;margin:24px 0" />
-        <p style="font-size:12px;color:#888">You're receiving this from HonestNeed. Manage your notification preferences in your account settings.</p>
+        <p style="font-size:12px;color:#888">You're receiving this from Honest Need. You can choose which emails you get in Settings, under Notifications.</p>
       </div>`;
   }
 }

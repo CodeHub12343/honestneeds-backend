@@ -190,6 +190,7 @@ class PaymentMethodController {
 
       winstonLogger.info('Adding payment method', { userId, type });
 
+      const isFirst = !(await PaymentMethod.exists({ user_id: userId, deleted_at: null, status: { $in: ['active', 'pending_verification'] } }));
       let paymentMethod;
 
       // Handle Stripe payment method
@@ -289,10 +290,10 @@ class PaymentMethodController {
           bank_routing_number_last_four: routingLast4,
           bank_routing_number: bank_account.routing_number ? encryptField(bank_account.routing_number) : null,
           status: 'pending_verification',
-          verification_method: 'micro_deposits',
+          verification_method: 'manual_review',
           verification_status: 'unverified',
           nickname: nickname || null,
-          is_primary: false // Banks require verification before being primary
+          is_primary: isFirst
         });
 
         await paymentMethod.save();
@@ -319,7 +320,8 @@ class PaymentMethodController {
               bank_account_last_four: paymentMethod.bank_account_last_four,
               status: paymentMethod.status,
               verification_status: paymentMethod.verification_status,
-              message: 'Bank account added. You will receive two small deposits to verify account ownership.'
+              is_primary: paymentMethod.is_primary,
+              message: 'Bank account added.'
             }
           }
         });
@@ -347,12 +349,12 @@ class PaymentMethodController {
           provider: 'twilio',
           stripe_payment_method_id: null, // Explicitly null for mobile money
           stripe_customer_id: null,
-          mobile_money_provider: 'mpesa', // Default
+          mobile_money_provider: req.validated?.mobile_money_provider || 'mpesa',
           mobile_number,
           status: 'pending_verification',
           verification_status: 'unverified',
           nickname: nickname || null,
-          is_primary: false // Mobile money requires verification
+          is_primary: isFirst
         });
 
         await paymentMethod.save();
@@ -372,7 +374,8 @@ class PaymentMethodController {
               display_name: paymentMethod.display_name,
               status: paymentMethod.status,
               verification_status: paymentMethod.verification_status,
-              message: 'Mobile money account added. Please check your phone for verification code.'
+              is_primary: paymentMethod.is_primary,
+              message: 'Mobile money account added.'
             }
           }
         });
@@ -420,7 +423,7 @@ class PaymentMethodController {
     try {
       const userId = req.user?.userId;
       const { id } = req.params;
-      const { nickname, set_primary } = req.body;
+      const { nickname, set_primary, bank_account: bank, mobile_number: mobile, mobile_money_provider: provider } = req.validated || req.body;
 
       if (!userId) {
         return res.status(401).json({
@@ -449,6 +452,33 @@ class PaymentMethodController {
       }
 
       // Update fields
+      if (paymentMethod.deleted_at) {
+        return res.status(404).json({ success: false, message: 'Payment method not found' });
+      }
+
+      // Corrected details. New numbers haven't been checked, so say so again.
+      if (bank && paymentMethod.type === 'bank_transfer') {
+        Object.assign(paymentMethod, {
+          bank_account_holder: bank.account_holder,
+          bank_name: bank.bank_name || null,
+          bank_account_type: bank.account_type || null,
+          bank_account_number: encryptField(bank.account_number),
+          bank_account_last_four: bank.account_number.slice(-4),
+          bank_routing_number: bank.routing_number ? encryptField(bank.routing_number) : null,
+          bank_routing_number_last_four: bank.routing_number ? bank.routing_number.slice(-4) : null,
+          status: 'pending_verification',
+          verification_status: 'unverified',
+        });
+      }
+      if (paymentMethod.type === 'mobile_money' && (mobile || provider)) {
+        if (mobile && mobile !== paymentMethod.mobile_number) {
+          paymentMethod.mobile_number = mobile;
+          paymentMethod.status = 'pending_verification';
+          paymentMethod.verification_status = 'unverified';
+        }
+        if (provider) paymentMethod.mobile_money_provider = provider;
+      }
+
       if (nickname !== undefined) {
         paymentMethod.nickname = nickname;
       }
@@ -477,7 +507,13 @@ class PaymentMethodController {
             display_name: paymentMethod.display_name,
             status: paymentMethod.status,
             is_primary: paymentMethod.is_primary,
-            nickname: paymentMethod.nickname
+            nickname: paymentMethod.nickname,
+            bank_account_holder: paymentMethod.bank_account_holder,
+            bank_name: paymentMethod.bank_name,
+            bank_account_type: paymentMethod.bank_account_type,
+            bank_account_last_four: paymentMethod.bank_account_last_four,
+            mobile_number: paymentMethod.mobile_number,
+            mobile_money_provider: paymentMethod.mobile_money_provider
           }
         }
       });
@@ -530,25 +566,16 @@ class PaymentMethodController {
         });
       }
 
-      // If primary, check if other methods exist
-      if (paymentMethod.is_primary) {
-        const otherMethods = await PaymentMethod.countDocuments({
-          user_id: userId,
-          _id: { $ne: id },
-          deleted_at: null,
-          status: 'active'
-        });
-
-        if (otherMethods === 0) {
-          return res.status(409).json({
-            success: false,
-            message: 'Cannot delete primary payment method without another active method'
-          });
-        }
+      if (paymentMethod.deleted_at) {
+        return res.status(200).json({ success: true, message: 'Payment method deleted successfully' });
       }
-
-      // Soft delete
+      const wasPrimary = paymentMethod.is_primary;
       await paymentMethod.softDelete();
+      // Someone with accounts left should always have a main one
+      if (wasPrimary) {
+        const [nextUp] = await PaymentMethod.findByUserActive(userId);
+        if (nextUp) await nextUp.setPrimary();
+      }
 
       winstonLogger.info('Payment method deleted', { userId, paymentMethodId: id });
 
@@ -576,172 +603,12 @@ class PaymentMethodController {
    * @returns {Object} Verification result
    */
   async verifyPaymentMethod(req, res) {
-    try {
-      const userId = req.user?.userId;
-      const { id } = req.params;
-      const { verification_code, micro_deposit_amounts } = req.body;
-
-      if (!userId) {
-        return res.status(401).json({
-          success: false,
-          message: 'Authentication required'
-        });
-      }
-
-      winstonLogger.info('Verifying payment method', { userId, paymentMethodId: id });
-
-      const paymentMethod = await PaymentMethod.findById(id);
-
-      if (!paymentMethod) {
-        return res.status(404).json({
-          success: false,
-          message: 'Payment method not found'
-        });
-      }
-
-      // Verify ownership
-      if (paymentMethod.user_id.toString() !== userId) {
-        return res.status(403).json({
-          success: false,
-          message: 'Cannot verify other user\'s payment methods'
-        });
-      }
-
-      // If already verified
-      if (paymentMethod.verification_status === 'verified') {
-        return res.status(200).json({
-          success: true,
-          data: {
-            payment_method: {
-              _id: paymentMethod._id,
-              type: paymentMethod.type,
-              verification_status: 'verified',
-              message: 'Payment method already verified'
-            }
-          }
-        });
-      }
-
-      // Handle different verification methods
-      if (paymentMethod.verification_method === 'micro_deposits') {
-        // Verify micro-deposit amounts
-        if (!micro_deposit_amounts || !Array.isArray(micro_deposit_amounts)) {
-          return res.status(400).json({
-            success: false,
-            message: 'Micro-deposit amounts required for bank verification'
-          });
-        }
-
-        // Simple validation - in production, query actual deposits from bank
-        if (
-          micro_deposit_amounts.length === 2 &&
-          micro_deposit_amounts[0] > 0 &&
-          micro_deposit_amounts[1] > 0
-        ) {
-          paymentMethod.micro_deposits = {
-            amounts: micro_deposit_amounts,
-            verified_at: new Date()
-          };
-          paymentMethod.verification_status = 'verified';
-          paymentMethod.status = 'active';
-          await paymentMethod.save();
-
-          winstonLogger.info('Bank account verified via micro-deposits', {
-            userId,
-            paymentMethodId: id
-          });
-
-          return res.status(200).json({
-            success: true,
-            data: {
-              payment_method: {
-                _id: paymentMethod._id,
-                type: paymentMethod.type,
-                display_name: paymentMethod.display_name,
-                verification_status: 'verified',
-                status: 'active',
-                message: 'Bank account verified successfully'
-              }
-            }
-          });
-        }
-
-        return res.status(400).json({
-          success: false,
-          message: 'Micro-deposit amounts do not match. Please try again.'
-        });
-      }
-
-      if (paymentMethod.verification_method === 'manual_review') {
-        return res.status(409).json({
-          success: false,
-          message: 'This payment method requires manual review by our team'
-        });
-      }
-
-      // For mobile money or other types
-      if (!verification_code) {
-        return res.status(400).json({
-          success: false,
-          message: 'Verification code is required'
-        });
-      }
-
-      // Simple validation - in production, verify against OTP service
-      if (verification_code.length === 6) {
-        paymentMethod.verification_status = 'verified';
-        paymentMethod.status = 'active';
-        if (paymentMethod.verification_method !== 'instant') {
-          paymentMethod.verification_code = null;
-        }
-        await paymentMethod.save();
-
-        winstonLogger.info('Payment method verified', {
-          userId,
-          paymentMethodId: id,
-          type: paymentMethod.type
-        });
-
-        return res.status(200).json({
-          success: true,
-          data: {
-            payment_method: {
-              _id: paymentMethod._id,
-              type: paymentMethod.type,
-              display_name: paymentMethod.display_name,
-              verification_status: 'verified',
-              status: 'active',
-              message: 'Payment method verified successfully'
-            }
-          }
-        });
-      }
-
-      // Invalid verification code
-      paymentMethod.verification_attempts = (paymentMethod.verification_attempts || 0) + 1;
-
-      if (paymentMethod.verification_attempts >= 3) {
-        paymentMethod.status = 'failed';
-        winstonLogger.warn('Payment method verification failed max attempts', {
-          userId,
-          paymentMethodId: id
-        });
-      }
-
-      await paymentMethod.save();
-
-      return res.status(400).json({
-        success: false,
-        message: `Invalid verification code. ${3 - paymentMethod.verification_attempts} attempts remaining.`
-      });
-    } catch (error) {
-      winstonLogger.error('Error verifying payment method', { error: error.message });
-      return res.status(500).json({
-        success: false,
-        message: 'Failed to verify payment method',
-        error: process.env.NODE_ENV === 'development' ? error.message : undefined
-      });
-    }
+    // This used to mark an account "verified" for any two amounts or any six
+    // digits, without checking them. Until a bank check is connected, say so.
+    return res.status(503).json({
+      success: false,
+      error: { code: 'ACCOUNT_CHECK_NOT_CONFIGURED', message: 'We can’t check payout accounts yet. You can use yours without it' },
+    });
   }
 
   /**
@@ -838,8 +705,8 @@ class PaymentMethodController {
       const link = await stripe.accountLinks.create({
         account: stripeAccountId,
         type: 'account_onboarding',
-        refresh_url: `${process.env.FRONTEND_URL}/settings/payment-methods?connect_refresh=true`,
-        return_url: `${process.env.FRONTEND_URL}/settings/payment-methods?connect_success=true`
+        refresh_url: `${process.env.FRONTEND_URL}/settings?connect_refresh=true`,
+        return_url: `${process.env.FRONTEND_URL}/settings?connect_success=true`
       });
 
       return res.json({

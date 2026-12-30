@@ -19,9 +19,17 @@ const Campaign = require('../../models/Campaign');
 const Transaction = require('../../models/Transaction');
 const UserReport = require('../../models/UserReport');
 const AuditService = require('./AuditService');
+const { pauseCampaignsOf, bringBackBusinessOf } = require('../accountClosure');
+const VerificationService = require('../VerificationService');
 const { ROLE_KEYS } = require('../../config/adminRoles');
 
-const SAFE_FIELDS = '-password_hash -verification_token -verification_token_expires -password_reset_token -password_reset_expires -phone_verification';
+const LIST_FIELDS = 'display_name email username role admin_roles blocked deleted_at verification_status trust_score created_at last_login login_count stats';
+
+const refuse = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
+/** What someone types is words to look for, not a pattern. */
+const literally = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const SAFE_FIELDS = '-password_hash -verification_token -verification_token_expires -password_reset_token -password_reset_expires -sessions_valid_after -phone_verification';
 
 class UserAdminService {
   // ── Listing & detail ──────────────────────────────────────────────────
@@ -31,7 +39,7 @@ class UserAdminService {
     const query = {};
 
     if (search) {
-      const s = String(search).trim();
+      const s = literally(String(search).trim().slice(0, 100));
       query.$or = [
         { email: { $regex: s, $options: 'i' } },
         { display_name: { $regex: s, $options: 'i' } },
@@ -39,7 +47,7 @@ class UserAdminService {
       ];
     }
     if (role && ['user', 'creator', 'admin'].includes(role)) query.role = role;
-    if (verified !== undefined && verified !== '') query.verified = verified === true || verified === 'true';
+    if (verified !== undefined && verified !== '') query.verification_status = String(verified) === 'true' ? 'verified' : { $ne: 'verified' };
 
     if (status === 'active') {
       query.deleted_at = null;
@@ -58,7 +66,7 @@ class UserAdminService {
     else sortObj.created_at = -1;
 
     const [users, total] = await Promise.all([
-      User.find(query).select(SAFE_FIELDS).sort(sortObj).skip(skip).limit(limit).lean(),
+      User.find(query).select(LIST_FIELDS).sort({ ...sortObj, _id: -1 }).skip(skip).limit(limit).lean(),
       User.countDocuments(query),
     ]);
 
@@ -77,10 +85,10 @@ class UserAdminService {
     const [campaignCount, donationAgg, reports, reportsAgainstCount] = await Promise.all([
       Campaign.countDocuments({ creator_id: userId, is_deleted: { $ne: true } }),
       Transaction.aggregate([
-        { $match: { supporter_id: user._id, status: { $in: ['verified', 'approved'] } } },
+        { $match: { supporter_id: user._id, transaction_type: 'donation', status: 'verified' } },
         { $group: { _id: null, total_cents: { $sum: '$amount_cents' }, count: { $sum: 1 } } },
       ]),
-      UserReport.find({ reported_user_id: userId }).sort({ created_at: -1 }).limit(20).lean(),
+      UserReport.find({ reported_user_id: userId }).sort({ created_at: -1 }).limit(20).populate('reporter_id', 'display_name email').lean(),
       UserReport.countDocuments({ reported_user_id: userId, status: { $in: ['open', 'investigating'] } }),
     ]);
 
@@ -105,12 +113,15 @@ class UserAdminService {
 
   static async setVerification(userId, approve, { adminId, notes, req } = {}) {
     const user = await this._loadUser(userId);
-    const before = { verified: user.verified, verification_status: user.verification_status };
+    const before = { verification_status: user.verification_status };
 
-    user.verified = approve;
-    user.verification_status = approve ? 'verified' : 'rejected';
-    if (notes) user.verification_notes = notes;
-    if (approve && user.verification_badges) user.verification_badges.identity_verified = true;
+    // `verified` only says the account may be used, so it is left alone here.
+    user.verification_status = approve ? 'verified' : 'unverified';
+    user.verification_notes = notes || null;
+    user.verification_badges.identity_verified = approve;
+    user.identity_tier = approve ? user.identity_tier || 'basic' : null;
+    VerificationService.recomputeTrustScore(user);
+    user.recomputeProfileCompletion();
     await user.save();
 
     await AuditService.record({
@@ -118,8 +129,8 @@ class UserAdminService {
       action: approve ? 'user.verified' : 'user.verification_rejected',
       entityType: 'User',
       entityId: user._id,
-      description: `User ${approve ? 'verified' : 'verification rejected'}`,
-      changes: { before, after: { verified: user.verified, verification_status: user.verification_status } },
+      description: approve ? 'Confirmed who a member is' : 'Took away a member’s ID check',
+      changes: { before, after: { verification_status: user.verification_status } },
       metadata: { notes },
       req,
     });
@@ -131,12 +142,10 @@ class UserAdminService {
   static async blockUser(userId, { adminId, reason, req } = {}) {
     const user = await this._loadUser(userId);
     if (user.role === 'admin') {
-      const err = new Error('Cannot block an admin account via user management');
-      err.statusCode = 400;
-      err.code = 'CANNOT_BLOCK_ADMIN';
-      throw err;
+      throw refuse(400, 'CANNOT_BLOCK_ADMIN', 'They’re on staff. Change their role first, then block them');
     }
     await user.blockUser(reason || 'Policy violation', adminId);
+    await pauseCampaignsOf(user._id);
     await AuditService.record({
       adminId,
       action: 'user.blocked',
@@ -152,6 +161,7 @@ class UserAdminService {
   static async unblockUser(userId, { adminId, req } = {}) {
     const user = await this._loadUser(userId);
     await user.unblockUser();
+    await bringBackBusinessOf(user);
     await AuditService.record({
       adminId,
       action: 'user.unblocked',
@@ -168,15 +178,13 @@ class UserAdminService {
   static async deleteUser(userId, { adminId, reason, req } = {}) {
     const user = await this._loadUser(userId);
     if (user.role === 'admin') {
-      const err = new Error('Cannot delete an admin account via user management');
-      err.statusCode = 400;
-      err.code = 'CANNOT_DELETE_ADMIN';
-      throw err;
+      throw refuse(400, 'CANNOT_DELETE_ADMIN', 'They’re on staff. Change their role first, then delete the account');
     }
     user.deleted_at = new Date();
     user.deletion_reason = reason || null;
     user.deleted_by = adminId;
     await user.save();
+    await pauseCampaignsOf(user._id);
     await AuditService.record({
       adminId,
       action: 'user.deleted',
@@ -195,6 +203,7 @@ class UserAdminService {
     user.deletion_reason = null;
     user.deleted_by = null;
     await user.save();
+    await bringBackBusinessOf(user);
     await AuditService.record({
       adminId,
       action: 'user.restored',
@@ -212,26 +221,24 @@ class UserAdminService {
     const user = await this._loadUser(userId);
     const before = { role: user.role, admin_roles: [...(user.admin_roles || [])] };
 
-    if (role) {
-      if (!['user', 'creator', 'admin'].includes(role)) {
-        const err = new Error('Invalid role');
-        err.statusCode = 400;
-        err.code = 'INVALID_ROLE';
-        throw err;
-      }
-      user.role = role;
+    if (String(user._id) === String(adminId)) {
+      throw refuse(400, 'OWN_ROLE', 'You can’t change your own role. Ask another lead admin');
     }
-
-    if (Array.isArray(adminRoles)) {
-      const invalid = adminRoles.filter((r) => !ROLE_KEYS.includes(r));
-      if (invalid.length) {
-        const err = new Error(`Invalid admin roles: ${invalid.join(', ')}`);
-        err.statusCode = 400;
-        err.code = 'INVALID_ADMIN_ROLES';
-        throw err;
-      }
-      user.admin_roles = adminRoles;
+    if (role && !['user', 'creator', 'admin'].includes(role)) throw refuse(400, 'INVALID_ROLE', 'Choose a role');
+    if (adminRoles !== undefined && (!Array.isArray(adminRoles) || adminRoles.some((r) => !ROLE_KEYS.includes(r)))) {
+      throw refuse(400, 'INVALID_ADMIN_ROLES', 'Choose what they can do from the list');
     }
+    const joining = user.role !== 'admin' && role === 'admin';
+    const staying = user.role === 'admin' && (!role || role === 'admin');
+    // An empty list means "can do everything", so it must never happen by leaving it out.
+    if ((joining || (staying && adminRoles)) && !adminRoles?.length) {
+      throw refuse(400, 'ADMIN_ROLES_REQUIRED', 'Choose at least one thing they can do');
+    }
+    if (joining && (user.blocked || user.deleted_at)) {
+      throw refuse(400, 'ACCOUNT_NOT_ACTIVE', 'This account is blocked or deleted, so it can’t join the staff');
+    }
+    if (role) user.role = role;
+    if (adminRoles) user.admin_roles = [...new Set(adminRoles)];
 
     // If demoted out of admin, clear granular roles.
     if (user.role !== 'admin') user.admin_roles = [];
@@ -258,16 +265,21 @@ class UserAdminService {
     if (severity) filter.severity = severity;
     if (reason) filter.reason = reason;
 
-    const [reports, total] = await Promise.all([
-      UserReport.find(filter)
-        .sort({ severity: -1, created_at: -1 })
-        .skip(skip)
-        .limit(limit)
-        .populate('reporter_id', 'display_name email')
-        .populate('reported_user_id', 'display_name email blocked')
-        .populate('resolved_by', 'display_name email')
-        .lean(),
+    const [found, total] = await Promise.all([
+      UserReport.aggregate([
+        { $match: filter },
+        { $addFields: { rank: { $indexOfArray: [['low', 'medium', 'high', 'critical'], '$severity'] } } },
+        { $sort: { rank: -1, created_at: -1 } },
+        { $skip: skip },
+        { $limit: limit },
+        { $project: { rank: 0 } },
+      ]),
       UserReport.countDocuments(filter),
+    ]);
+    const reports = await UserReport.populate(found, [
+      { path: 'reporter_id', select: 'display_name email' },
+      { path: 'reported_user_id', select: 'display_name email blocked' },
+      { path: 'resolved_by', select: 'display_name email' },
     ]);
     return { reports, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) || 1 } };
   }
@@ -280,6 +292,7 @@ class UserAdminService {
       err.code = 'REPORT_NOT_FOUND';
       throw err;
     }
+    if (['resolved', 'dismissed'].includes(report.status)) throw refuse(409, 'ALREADY_SORTED', 'Someone has already dealt with this report');
     await report.resolve(resolution, actionTaken, adminId);
     await AuditService.record({
       adminId,
@@ -301,6 +314,7 @@ class UserAdminService {
       err.code = 'REPORT_NOT_FOUND';
       throw err;
     }
+    if (['resolved', 'dismissed'].includes(report.status)) throw refuse(409, 'ALREADY_SORTED', 'Someone has already dealt with this report');
     await report.dismiss(reason, adminId);
     await AuditService.record({
       adminId,

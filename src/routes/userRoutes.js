@@ -18,12 +18,14 @@ const profileController = require('../controllers/ProfileController');
 const { authMiddleware, optionalAuthMiddleware } = require('../middleware/authMiddleware');
 const { createUploadMiddleware } = require('../middleware/uploadMiddleware');
 
+const limits = require('../middleware/accountLimits');
+
 const router = express.Router();
 
-// Avatar upload middleware (5MB max, avatars folder)
+// Avatar upload middleware (10MB max, avatars folder)
 const avatarUploadMiddleware = createUploadMiddleware({
   folder: 'honestneed/avatars',
-  maxFileSize: 5 * 1024 * 1024, // 5MB
+  maxFileSize: 10 * 1024 * 1024, // 10MB
 });
 
 // ──────────────────────────────────────────────────────────────────────
@@ -89,13 +91,13 @@ router.patch('/:id/settings', authMiddleware, userController.updateSettings);
  * Change user password
  * Protected - requires current password verification
  */
-router.post('/:id/change-password', authMiddleware, userController.changePassword);
+router.post('/:id/change-password', authMiddleware, limits.password, userController.changePassword);
 
 /**
  * DELETE /users/:id
  * Delete user account (soft delete)
  * Protected - user can delete own (requires password), admin can delete any
  */
-router.delete('/:id', authMiddleware, userController.deleteAccount);
+router.delete('/:id', authMiddleware, limits.password, userController.deleteAccount);
 
 module.exports = router;

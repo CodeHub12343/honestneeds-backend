@@ -3,6 +3,7 @@
  * Stores donation and transaction records with verification status
  */
 
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 const transactionSchema = new mongoose.Schema(
@@ -55,7 +56,7 @@ const transactionSchema = new mongoose.Schema(
     },
     payment_method: {
       type: String,
-      enum: ['paypal', 'stripe', 'bank_transfer', 'credit_card', 'check', 'money_order', 'venmo', 'internal_wallet'],
+      enum: ['paypal', 'stripe', 'bank_transfer', 'credit_card', 'check', 'money_order', 'venmo', 'cashapp', 'crypto', 'other', 'internal_wallet'],
       required: true,
     },
     // Transaction status
@@ -194,12 +195,11 @@ const transactionSchema = new mongoose.Schema(
     idempotency_key: {
       type: String,
       unique: true,
-      sparse: true, // Allow null for existing transactions
-      index: true,
+      sparse: true, // older gifts don't have one
       description: 'Unique key for preventing duplicate donations on retry',
     },
     // IP and user agent for fraud detection
-    ip_address: String,
+    ip_address: { type: String, set: hideAddress },
     user_agent: String,
     device_info: String,
     // Share-to-Earn: links a 'share_reward' transaction back to the donation
@@ -221,7 +221,6 @@ const transactionSchema = new mongoose.Schema(
     created_at: {
       type: Date,
       default: Date.now,
-      index: true,
     },
     updated_at: {
       type: Date,
@@ -240,11 +239,6 @@ transactionSchema.index({ supporter_id: 1, created_at: -1 });
 transactionSchema.index({ creator_id: 1, created_at: -1 });
 transactionSchema.index({ status: 1, created_at: -1 });
 transactionSchema.index({ created_at: -1 });
-// ✅ ADDED: Index for idempotency key lookup
-transactionSchema.index(
-  { idempotency_key: 1 },
-  { unique: true, sparse: true, name: 'idempotency_key_idx' }
-);
 // Index for hold processing job efficiency
 transactionSchema.index({ status: 1, hold_until_date: 1 });
 transactionSchema.index({ hold_until_date: 1, status: 1 });
@@ -301,7 +295,7 @@ transactionSchema.methods.verify = function (verifierId, role = 'admin') {
 
 // Method to reject transaction
 transactionSchema.methods.reject = function (adminId, reason) {
-  this.status = 'failed';
+  this.status = 'rejected';
   this.rejected_by = adminId;
   this.rejected_at = new Date();
   this.rejection_reason = reason;

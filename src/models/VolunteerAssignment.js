@@ -297,7 +297,7 @@ VolunteerAssignmentSchema.statics.getVolunteerStats = async function (volunteerI
   const stats = await this.aggregate([
     {
       $match: {
-        volunteer_id: mongoose.Types.ObjectId(volunteerId),
+        volunteer_id: new mongoose.Types.ObjectId(volunteerId),
         deleted_at: null,
       },
     },
@@ -346,7 +346,7 @@ VolunteerAssignmentSchema.statics.getCampaignStats = async function (campaignId)
   const stats = await this.aggregate([
     {
       $match: {
-        campaign_id: mongoose.Types.ObjectId(campaignId),
+        campaign_id: new mongoose.Types.ObjectId(campaignId),
         deleted_at: null,
       },
     },

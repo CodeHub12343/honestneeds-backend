@@ -6,16 +6,13 @@
 const crypto = require('crypto');
 const userService = require('../services/userService');
 const { logger } = require('../utils/logger');
-const { generateToken } = require('../utils/jwt');
+const { generateToken, extractTokenFromHeader } = require('../utils/jwt');
 // hashPassword is intentionally not imported: every write to password_hash
 // goes through the User pre-save hook, which does the hashing.
-const { verifyPassword } = require('../utils/passwordUtils');
-const { sendPasswordResetEmail } = require('../utils/emailService');
-const {
-  validatePasswordResetRequest,
-  validatePasswordReset,
-  normalizeEmail,
-} = require('../utils/validation');
+const { emailReady, sendPasswordResetEmail } = require('../utils/emailService');
+const { validatePasswordResetRequest, validatePasswordReset } = require('../utils/validation');
+const { checkSession, endSession } = require('../utils/session');
+const siteUrl = require('../utils/siteUrl');
 
 /**
  * POST /auth/register
@@ -25,13 +22,6 @@ const register = async (req, res, next) => {
   try {
     const { email, password, displayName, firstName, lastName, username } = req.body;
 
-    logger.info('📝 Register Handler: Processing registration request', {
-      email,
-      displayName,
-      method: req.method,
-      path: req.path,
-    });
-
     const result = await userService.register({
       email,
       password,
@@ -39,20 +29,7 @@ const register = async (req, res, next) => {
       firstName,
       lastName,
       username,
-    });
-
-    logger.info('✅ Register Handler: User registered successfully', {
-      userId: result.user.id,
-      email: result.user.email,
-      displayName: result.user.displayName,
-      tokenGenerated: !!result.accessToken,
-      tokenLength: result.accessToken ? result.accessToken.length : 0,
-      tokenPreview: result.accessToken ? result.accessToken.substring(0, 50) + '...' : 'none',
-    });
-
-    logger.debug('📦 Register Handler: Response data being sent', {
-      userData: result.user,
-      tokenPreview: result.accessToken ? result.accessToken.substring(0, 30) + '...' : 'none',
+      siteUrl: siteUrl(req.headers.origin),
     });
 
     res.status(201).json({
@@ -65,12 +42,6 @@ const register = async (req, res, next) => {
       },
     });
   } catch (error) {
-    logger.error('❌ Register Handler: Registration failed', {
-      email: req.body.email,
-      errorMessage: error.message,
-      errorCode: error.code,
-      statusCode: error.statusCode,
-    });
     next(error);
   }
 };
@@ -83,28 +54,9 @@ const login = async (req, res, next) => {
   try {
     const { email, password } = req.body;
 
-    logger.info('🔐 Login Handler: Processing login request', {
-      email,
-      method: req.method,
-      path: req.path,
-    });
-
     const result = await userService.login({
       email,
       password,
-    });
-
-    logger.info('✅ Login Handler: User authenticated successfully', {
-      userId: result.user.id,
-      email: result.user.email,
-      tokenGenerated: !!result.accessToken,
-      tokenLength: result.accessToken ? result.accessToken.length : 0,
-      tokenPreview: result.accessToken ? result.accessToken.substring(0, 50) + '...' : 'none',
-    });
-
-    logger.debug('📦 Login Handler: Response data being sent', {
-      userData: result.user,
-      tokenPreview: result.accessToken ? result.accessToken.substring(0, 30) + '...' : 'none',
     });
 
     res.status(200).json({
@@ -117,12 +69,6 @@ const login = async (req, res, next) => {
       },
     });
   } catch (error) {
-    logger.error('❌ Login Handler: Login failed', {
-      email: req.body.email,
-      errorMessage: error.message,
-      errorCode: error.code,
-      statusCode: error.statusCode,
-    });
     next(error);
   }
 };
@@ -142,44 +88,22 @@ const refreshAccessToken = async (req, res, next) => {
       throw error;
     }
 
-    // Verify refresh token. A malformed / expired / wrong-secret token is a
-    // client problem (401), not a server fault. verifyToken throws bare
-    // JsonWebTokenError / TokenExpiredError without a statusCode, which the
-    // global handler otherwise reports as a 500 UNKNOWN — noise in the logs and
-    // a misleading status for the client's silent-refresh flow.
-    const { verifyToken } = require('../utils/jwt');
-    let decoded;
+    // Also refuses a login that was ended, or an account that is closed or
+    // suspended. A bad or old token is a client problem (401), not a fault here.
+    let session;
     try {
-      decoded = verifyToken(refreshToken);
-    } catch (verifyError) {
-      const error = new Error(
-        verifyError.name === 'TokenExpiredError'
-          ? 'Refresh token has expired'
-          : 'Invalid refresh token'
-      );
-      error.statusCode = 401;
-      error.code =
-        verifyError.name === 'TokenExpiredError'
-          ? 'REFRESH_TOKEN_EXPIRED'
-          : 'INVALID_REFRESH_TOKEN';
-      throw error;
+      session = await checkSession(refreshToken, 'refresh');
+    } catch (refused) {
+      if (!refused.sessionRefused && !['TokenExpiredError', 'JsonWebTokenError'].includes(refused.name)) throw refused;
+      const expired = refused.name === 'TokenExpiredError';
+      refused.statusCode = 401;
+      refused.code = refused.code || (expired ? 'REFRESH_TOKEN_EXPIRED' : 'INVALID_REFRESH_TOKEN');
+      throw refused;
     }
-
-    if (decoded.type !== 'refresh') {
-      const error = new Error('Invalid token type');
-      error.statusCode = 401;
-      error.code = 'INVALID_TOKEN_TYPE';
-      throw error;
-    }
-
-    // Get user to verify they still exist and get their roles
-    const userResult = await userService.getUserById(decoded.userId);
+    const { decoded, role } = session;
 
     // Generate new access token (lifetime comes from JWT_EXPIRY env default)
-    const newAccessToken = generateToken(
-      decoded.userId,
-      userResult.user.role ? [userResult.user.role] : ['user']
-    );
+    const newAccessToken = generateToken(decoded.userId, [role]);
 
     logger.info('Access token refreshed', {
       userId: decoded.userId,
@@ -291,9 +215,11 @@ const changePassword = async (req, res, next) => {
       userId: req.user.id,
     });
 
+    // Every other device is logged out; this one carries on with these
     res.status(200).json({
       success: true,
       message: result.message,
+      data: { token: result.accessToken, refreshToken: result.refreshToken },
     });
   } catch (error) {
     next(error);
@@ -313,7 +239,7 @@ const deleteAccount = async (req, res, next) => {
       throw error;
     }
 
-    const result = await userService.deleteAccount(req.user.id);
+    const result = await userService.deleteAccount(req.user.id, req.body || {});
 
     logger.info('User account deleted via endpoint', {
       userId: req.user.id,
@@ -322,6 +248,7 @@ const deleteAccount = async (req, res, next) => {
     res.status(200).json({
       success: true,
       message: result.message,
+      data: { campaigns_paused: result.campaigns_paused },
     });
   } catch (error) {
     next(error);
@@ -330,47 +257,14 @@ const deleteAccount = async (req, res, next) => {
 
 /**
  * POST /auth/logout
- * Logout user - invalidates tokens and clears session
- * Optionally stores token in blacklist for instant revocation
+ * Ends this login. Body: { refreshToken } so that one stops working too.
  */
 const logout = async (req, res, next) => {
   try {
-    // If user is authenticated, log the logout and optionally blacklist token
-    if (req.user) {
-      // Get the token from Authorization header
-      const authHeader = req.headers.authorization;
-      const token = authHeader && authHeader.split(' ')[1];
-
-      // Store token in blacklist if present (optional, for instant revocation)
-      if (token) {
-        const TokenBlacklist = require('../models/TokenBlacklist');
-        
-        // Extract expiration time from token
-        const { verifyToken } = require('../utils/jwt');
-        try {
-          const decoded = verifyToken(token);
-          if (decoded && decoded.exp) {
-            // Store token in blacklist with expiration
-            await TokenBlacklist.create({
-              token: token.substring(0, 50), // Store token hash for privacy
-              user_id: req.user.id,
-              expires_at: new Date(decoded.exp * 1000),
-            });
-          }
-        } catch (tokenError) {
-          // Token parsing error - still allow logout
-          logger.warn('Could not extract token details for blacklist', {
-            userId: req.user.id,
-            error: tokenError.message,
-          });
-        }
-      }
-
-      logger.info('User logged out successfully', {
-        userId: req.user.id,
-        email: req.user.email,
-      });
-    }
+    // Works even if the login has already run out: leaving must never fail
+    const access = extractTokenFromHeader(req.headers.authorization);
+    const refresh = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : null;
+    await Promise.all([access, refresh].filter(Boolean).map((token) => endSession(token)));
 
     res.status(200).json({
       success: true,
@@ -401,69 +295,40 @@ const requestPasswordReset = async (req, res, next) => {
       throw error;
     }
 
-    const { email, resetUrl } = validation.data;
-
-    // Find user by email
-    const User = require('../models/User');
-    const user = await User.findOne({ email });
-
-    // For security, don't reveal if user exists
-    if (!user) {
-      logger.info('Password reset requested for non-existent email', { email });
-      return res.status(200).json({
-        success: true,
-        message: 'If an account exists with this email, a password reset link will be sent',
+    if (!(await emailReady())) {
+      throw Object.assign(new Error('We can’t send emails yet, so passwords can’t be reset. Please contact us'), {
+        statusCode: 503,
+        code: 'EMAIL_NOT_CONFIGURED',
       });
     }
 
-    // Generate secure random token (32 bytes = 256-bit)
-    const resetToken = crypto.randomBytes(32).toString('hex');
+    const { email, resetUrl } = validation.data;
+    const User = require('../models/User');
+    const user = await User.findOne({ email, deleted_at: null, blocked: { $ne: true } });
 
-    // Hash token for storage in database
-    const hashedToken = crypto.createHash('sha256').update(resetToken).digest('hex');
-
-    // Set expiry to 24 hours from now
-    const expiryDate = new Date(Date.now() + 24 * 60 * 60 * 1000);
-
-    // Save token and expiry to user
-    user.password_reset_token = hashedToken;
-    user.password_reset_expires = expiryDate;
-    await user.save();
-
-    // Send email with reset link
-    try {
-      await sendPasswordResetEmail(email, resetToken, resetUrl);
-    } catch (emailError) {
-      // Clear reset token if email fails
-      user.password_reset_token = null;
-      user.password_reset_expires = null;
-      await user.save();
-
-      // The reason goes in the MESSAGE, not just the metadata object: the
-      // console logger does not render metadata, so "Failed to send password
-      // reset email" was all an operator saw — the provider's actual
-      // explanation (unverified sender, bad key, quota) was invisible.
-      logger.error(
-        `Failed to send password reset email [${emailError.code || 'NO_CODE'}]: ${emailError.message}`,
-        { userId: user._id, email, error: emailError.message }
-      );
-
-      const error = new Error('Failed to send password reset email. Please try again later.');
-      error.statusCode = 500;
-      error.code = 'EMAIL_SEND_FAILED';
-      throw error;
-    }
-
-    logger.info('Password reset email sent', {
-      userId: user._id,
-      email,
-    });
-
+    // The same answer whether or not there's an account, so nobody can use this
+    // to find out who is a member. It's sent before the email for that reason too.
     res.status(200).json({
       success: true,
-      message: 'Password reset link sent to your email. Link expires in 24 hours.',
+      message: 'If there’s an account with that email, a link is on its way. It works for 24 hours.',
     });
+    if (!user) return;
+
+    // Only a hash is stored, so the database never holds a working link
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    user.password_reset_token = crypto.createHash('sha256').update(resetToken).digest('hex');
+    user.password_reset_expires = new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+    try {
+      await user.save();
+      await sendPasswordResetEmail(email, resetToken, siteUrl(resetUrl));
+      logger.info('Password reset email sent', { userId: user._id });
+    } catch (emailError) {
+      // The reason goes in the MESSAGE: the console logger doesn't show metadata
+      logger.error(`Failed to send password reset email [${emailError.code || 'NO_CODE'}]: ${emailError.message}`, { userId: user._id });
+    }
   } catch (error) {
+    if (res.headersSent) return logger.error(`Password reset request failed: ${error.message}`);
     next(error);
   }
 };
@@ -490,6 +355,8 @@ const verifyResetToken = async (req, res, next) => {
     const User = require('../models/User');
     const user = await User.findOne({
       password_reset_token: hashedToken,
+      deleted_at: null,
+      blocked: { $ne: true },
       password_reset_expires: { $gt: new Date() },
     });
 
@@ -499,11 +366,6 @@ const verifyResetToken = async (req, res, next) => {
       error.code = 'INVALID_TOKEN';
       throw error;
     }
-
-    logger.info('Password reset token verified', {
-      userId: user._id,
-      email: user.email,
-    });
 
     res.status(200).json({
       success: true,
@@ -544,6 +406,8 @@ const resetPassword = async (req, res, next) => {
     const User = require('../models/User');
     const user = await User.findOne({
       password_reset_token: hashedToken,
+      deleted_at: null,
+      blocked: { $ne: true },
       password_reset_expires: { $gt: new Date() },
     });
 
@@ -566,7 +430,6 @@ const resetPassword = async (req, res, next) => {
 
     logger.info('User password reset successfully', {
       userId: user._id,
-      email: user.email,
     });
 
     res.status(200).json({

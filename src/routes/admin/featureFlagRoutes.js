@@ -9,17 +9,16 @@
 
 const express = require('express');
 
-const requireAdminRoles = require('../../middleware/requireAdminRoles');
+const { requirePermission } = require('../../middleware/adminAuth');
+const { PERMISSIONS } = require('../../config/adminRoles');
 const controller = require('../../controllers/admin/FeatureFlagController');
 
 const router = express.Router();
 
-// Reads: any admin.
-router.get('/', controller.list);
+router.get('/', requirePermission(PERMISSIONS.CONFIG_VIEW), controller.list);
 
-// Writes: super_admin or finance (configuration-grade mutation).
-router.post('/bulk', requireAdminRoles(['super_admin', 'finance']), controller.bulkSet);
-router.post('/:key', requireAdminRoles(['super_admin', 'finance']), controller.set);
-router.delete('/:key', requireAdminRoles(['super_admin', 'finance']), controller.reset);
+router.post('/bulk', requirePermission(PERMISSIONS.CONFIG_MANAGE), controller.bulkSet);
+router.post('/:key', requirePermission(PERMISSIONS.CONFIG_MANAGE), controller.set);
+router.delete('/:key', requirePermission(PERMISSIONS.CONFIG_MANAGE), controller.reset);
 
 module.exports = router;

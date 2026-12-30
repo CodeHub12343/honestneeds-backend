@@ -23,6 +23,7 @@ const Campaign = require('../models/Campaign');
 const { ShareRecord } = require('../models/Share');
 const User = require('../models/User');
 const ReferralTracking = require('../models/ReferralTracking');
+const SharerLedger = require('./SharerLedger');
 const winstonLogger = require('../utils/winstonLogger');
 
 // ── Anti-fraud thresholds (configurable; production-safe defaults) ──
@@ -78,7 +79,7 @@ class ShareRewardService {
       // ===== STEP 1: Validate Share Record =====
 
       // Find share record by referral code
-      const shareRecord = await ShareRecord.findOne({ referral_code: referralCode });
+      const shareRecord = await ShareRecord.findOne({ referral_code: String(referralCode || '').trim().toUpperCase() });
 
       if (!shareRecord) {
         winstonLogger.warn('⚠️ ShareRewardService: Share record not found for referral code', {
@@ -298,6 +299,33 @@ class ShareRewardService {
 
       // ===== STEP 5: Create Reward Transaction =====
 
+      // Set the money aside before the reward exists, in one step. Two gifts
+      // confirmed at the same moment can then never spend the same budget.
+      const reward = shareConfig.amount_per_share;
+      const reserved = await Campaign.findOneAndUpdate(
+        {
+          _id: campaignId,
+          'share_config.is_paid_sharing_active': true,
+          'share_config.amount_per_share': reward,
+          'share_config.committed_budget_remaining': { $gte: reward },
+        },
+        {
+          $inc: {
+            'share_config.committed_budget_remaining': -reward,
+            'share_config.committed_total': reward,
+          },
+        },
+        { new: true }
+      );
+      if (!reserved) {
+        return { success: true, reward_created: false, reason: 'Campaign budget exhausted' };
+      }
+      const giveBudgetBack = () =>
+        Campaign.updateOne(
+          { _id: campaignId },
+          { $inc: { 'share_config.committed_budget_remaining': reward, 'share_config.committed_total': -reward } }
+        );
+
       winstonLogger.info('💰 ShareRewardService: Creating reward transaction', {
         campaignId,
         supporterId: shareRecord.supporter_id,
@@ -325,13 +353,18 @@ class ShareRewardService {
         notes: [
           {
             timestamp: new Date(),
-            note: `Reward for share via ${shareRecord.channel} - ${shareConfig.amount_per_share / 100} USD`,
-            created_by: null, // System
+            action: 'reward_created',
+            detail: `Reward for share via ${shareRecord.channel}`,
           },
         ],
       });
 
-      await rewardTransaction.save();
+      try {
+        await rewardTransaction.save();
+      } catch (saveError) {
+        await giveBudgetBack();
+        throw saveError;
+      }
 
       winstonLogger.info('✅ ShareRewardService: Reward transaction created', {
         transactionId: rewardTransaction._id,
@@ -427,58 +460,20 @@ class ShareRewardService {
 
       // ===== STEP 7: Update Campaign Metrics & Budget =====
 
-      // Trust-based accounting: draw down the declared liability pool and grow
-      // the cumulative-accrued counter.
-      shareConfig.committed_budget_remaining -= shareConfig.amount_per_share;
-      shareConfig.committed_total = (shareConfig.committed_total || 0) + shareConfig.amount_per_share;
-      shareConfig.last_config_update = new Date();
-
-      // Auto-pause when the pool can no longer cover another reward.
-      if (shareConfig.committed_budget_remaining < shareConfig.amount_per_share) {
-        shareConfig.is_paid_sharing_active = false;
-        if (shareConfig.committed_budget_remaining < 0) {
-          shareConfig.committed_budget_remaining = 0;
-        }
-
-        winstonLogger.info('⚠️ ShareRewardService: Share budget exhausted - pausing paid sharing', {
-          campaignId,
-          totalBudget: shareConfig.total_budget,
-          committedTotal: shareConfig.committed_total,
-          committedBudgetRemaining: shareConfig.committed_budget_remaining,
-        });
-      }
-
-      // Update campaign metrics
-      const updatedCampaign = await Campaign.findByIdAndUpdate(
-        campaignId,
+      await Campaign.updateOne(
+        { _id: campaignId },
         {
-          share_config: shareConfig,
           $inc: {
             'metrics.shares_paid': 1,
             'metrics.conversions_from_shares': 1,
-            // Owed-but-unpaid liability the creator must settle.
-            'metrics.total_share_rewards_pending': shareConfig.amount_per_share,
+            'metrics.total_share_rewards_pending': reward,
           },
-          $push: {
-            'metrics.share_reward_transactions': {
-              reward_transaction_id: rewardTransaction._id,
-              amount_cents: shareConfig.amount_per_share,
-              status: 'owed',
-              created_at: new Date(),
-            },
-          },
-        },
-        { new: true }
+          // Stop offering rewards once the budget can't cover another one.
+          ...(reserved.share_config.committed_budget_remaining < reward && {
+            $set: { 'share_config.is_paid_sharing_active': false, 'share_config.paused_by_budget': true },
+          }),
+        }
       );
-
-      winstonLogger.info('✅ ShareRewardService: Campaign metrics and budget updated', {
-        campaignId,
-        newBudgetRemaining: shareConfig.committed_budget_remaining,
-        committedTotal: shareConfig.committed_total,
-        isPaidSharingActive: shareConfig.is_paid_sharing_active,
-      });
-
-      // ===== STEP 8: Emit Events =====
 
       // Emit event for logging service, notifications, etc.
       const event = {
@@ -514,11 +509,8 @@ class ShareRewardService {
             channel: shareRecord.channel,
           },
           overrides: {
-            title: '🎉 You earned a share reward',
-            message: `Your share of "${campaign.title}" converted — $${(shareConfig.amount_per_share / 100).toFixed(2)} is now owed to you. Request a payout anytime; the creator pays you directly.`,
-            action_url: '/shares',
-            icon_emoji: '🎉',
-            color: 'success',
+            message: `Someone gave to "${campaign.title}" through your link, so you earned $${(reward / 100).toFixed(2)}. Ask to be paid whenever you like.`,
+            action_url: '/wallet',
           },
         });
       } catch (notifyErr) {
@@ -556,6 +548,72 @@ class ShareRewardService {
         error: 'SHARE_REWARD_PROCESSING_ERROR',
         message: error.message,
       };
+    }
+  }
+
+  /**
+   * The gift behind a reward was given back or never arrived, so the reward goes
+   * too, unless the owner has already paid it.
+   */
+  static async withdrawForDonation(donationId) {
+    try {
+      const reward = await Transaction.findOneAndUpdate(
+        {
+          transaction_type: 'share_reward',
+          related_donation_id: donationId,
+          status: { $in: ['owed', 'approved', 'pending_hold'] },
+        },
+        {
+          $set: { status: 'rejected', rejected_at: new Date(), rejection_reason: 'The gift behind this reward was returned.' },
+          $push: { notes: { action: 'reward_withdrawn', detail: 'The gift behind this reward was returned.', timestamp: new Date() } },
+        },
+        { new: true }
+      );
+      if (!reward) return false;
+
+      const amount = reward.amount_cents;
+      await Campaign.updateOne(
+        { _id: reward.campaign_id },
+        {
+          $inc: {
+            'share_config.committed_budget_remaining': amount,
+            'share_config.committed_total': -amount,
+            'metrics.shares_paid': -1,
+            'metrics.conversions_from_shares': -1,
+            'metrics.total_share_rewards_pending': -amount,
+          },
+        }
+      );
+      // Sharing that only stopped because the money ran out can carry on.
+      await Campaign.updateOne(
+        {
+          _id: reward.campaign_id,
+          'share_config.paused_by_budget': true,
+          $expr: { $gte: ['$share_config.committed_budget_remaining', '$share_config.amount_per_share'] },
+        },
+        { $set: { 'share_config.is_paid_sharing_active': true, 'share_config.paused_by_budget': false } }
+      );
+      await ShareRecord.updateOne(
+        { _id: reward.related_share_id },
+        { $inc: { conversions: -1 }, $pull: { conversion_ids: donationId, conversion_reward_ids: reward._id } }
+      );
+      await ReferralTracking.updateOne(
+        { share_id: reward.related_share_id, 'conversions.donation_id': donationId },
+        { $pull: { conversions: { donation_id: donationId } }, $inc: { total_conversions: -1 } }
+      );
+      await SharerLedger.trimClaims(reward.supporter_id, reward.campaign_id);
+
+      const campaign = await Campaign.findById(reward.campaign_id).select('title').lean();
+      const NotificationDispatcher = require('./NotificationDispatcher');
+      await NotificationDispatcher.notify({
+        userId: reward.supporter_id,
+        type: 'share_reward_withdrawn',
+        data: { campaign_id: reward.campaign_id, campaign_title: campaign?.title, amount_cents: amount },
+      });
+      return true;
+    } catch (error) {
+      winstonLogger.error('Could not withdraw a sharing reward', { donationId: String(donationId), error: error.message });
+      return false;
     }
   }
 

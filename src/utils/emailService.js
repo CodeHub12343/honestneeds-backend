@@ -43,7 +43,7 @@ const SMTP_SECURE = (pick('SMTP_SECURE') || '') === 'true' || SMTP_PORT === 465;
 
 const FROM_EMAIL =
   pick('SENDER_EMAIL', 'FROM_EMAIL', 'SENDGRID_FROM_EMAIL') || 'noreply@honestneed.com';
-const FROM_NAME = pick('FROM_NAME') || 'HonestNeed';
+const FROM_NAME = pick('FROM_NAME') || 'Honest Need';
 
 let sendgrid = null;
 if (SENDGRID_API_KEY) {
@@ -184,6 +184,61 @@ const sendMail = async ({ to, subject, html, text }) => {
   return { provider: 'smtp', messageId: info.messageId };
 };
 
+let mailServer = { at: 0, up: false };
+/**
+ * False when email isn't set up, or its server isn't answering, so callers can
+ * say so instead of promising a message that will never arrive.
+ */
+const emailReady = async () => {
+  if (EMAIL_MODE === 'unconfigured') return false;
+  if (!transporter) return true; // sent over the web, which reports its own failures
+  if (Date.now() - mailServer.at > 60 * 1000) {
+    const up = await transporter.verify().then(() => true, () => false);
+    mailServer = { at: Date.now(), up };
+    if (!up) logger.warn('The email server is not answering, so emails cannot be sent');
+  }
+  return mailServer.up;
+};
+
+/** The link that proves someone can read the email address they signed up with. */
+const sendEmailCheck = async (email, name, link) => {
+  const safeName = String(name || '').replace(/[&<>"']/g, (x) => `&#${x.charCodeAt(0)};`);
+  await sendMail({
+    to: email,
+    subject: 'Confirm your email for Honest Need',
+    text: `Hi ${name || 'there'},\n\nOpen this link to confirm your email address. It works for 24 hours.\n\n${link}\n\nIf you didn't join Honest Need, you can ignore this email.`,
+    html: `<!DOCTYPE html><html><body style="margin:0;background:#f4f7f5;font-family:Arial,sans-serif;color:#10241b">
+      <div style="max-width:560px;margin:0 auto;padding:32px 20px">
+        <div style="background:#ffffff;border-radius:16px;padding:32px">
+          <h1 style="margin:0 0 16px;font-size:26px">Confirm your email</h1>
+          <p style="font-size:17px;line-height:1.6">Hi ${safeName || 'there'}, press the button to confirm this is your email address. The link works for 24 hours.</p>
+          <p style="margin:28px 0"><a href="${link}" style="display:inline-block;background:#0b5e3f;color:#ffffff;text-decoration:none;font-weight:bold;font-size:17px;padding:14px 26px;border-radius:12px">Confirm my email</a></p>
+          <p style="font-size:14px;line-height:1.6;color:#4d5a52;word-break:break-all">Or copy this address into your browser: ${link}</p>
+          <p style="font-size:14px;line-height:1.6;color:#4d5a52">If you didn’t join Honest Need, you can ignore this email.</p>
+        </div>
+      </div></body></html>`,
+  });
+};
+
+/** Thanks a sponsor and gives them the private link to finish their plaque. */
+const sendSponsorEmail = async (email, name, amount, link) => {
+  const safeName = String(name || '').replace(/[&<>"']/g, (x) => `&#${x.charCodeAt(0)};`);
+  await sendMail({
+    to: email,
+    subject: 'Thank you for sponsoring your neighbors',
+    text: `Hi ${name || 'there'},\n\nWe have your ${amount} sponsorship. Thank you.\n\nOpen this link to choose what goes on your plaque. It's private, so please don't share it.\n\n${link}`,
+    html: `<!DOCTYPE html><html><body style="margin:0;background:#f4f7f5;font-family:Arial,sans-serif;color:#10241b">
+      <div style="max-width:560px;margin:0 auto;padding:32px 20px">
+        <div style="background:#ffffff;border-radius:16px;padding:32px">
+          <h1 style="margin:0 0 16px;font-size:26px">Thank you</h1>
+          <p style="font-size:17px;line-height:1.6">Hi ${safeName || 'there'}, we have your ${amount} sponsorship. Press the button to choose what goes on your plaque. The link is private, so please don’t share it.</p>
+          <p style="margin:28px 0"><a href="${link}" style="display:inline-block;background:#0b5e3f;color:#ffffff;text-decoration:none;font-weight:bold;font-size:17px;padding:14px 26px;border-radius:12px">Finish my plaque</a></p>
+          <p style="font-size:14px;line-height:1.6;color:#4d5a52;word-break:break-all">Or copy this address into your browser: ${link}</p>
+        </div>
+      </div></body></html>`,
+  });
+};
+
 /**
  * Send password reset email
  * @param {string} email - User's email address
@@ -200,7 +255,7 @@ const sendPasswordResetEmail = async (email, resetToken, baseUrl) => {
     const mailOptions = {
       from: process.env.SENDER_EMAIL || 'noreply@honestneed.com',
       to: email,
-      subject: 'Password Reset - HonestNeed',
+      subject: 'Password Reset - Honest Need',
       html: `
         <!DOCTYPE html>
         <html>
@@ -208,9 +263,9 @@ const sendPasswordResetEmail = async (email, resetToken, baseUrl) => {
             <style>
               body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
               .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-              .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 20px; text-align: center; border-radius: 5px 5px 0 0; }
+              .header { background: #0b5e3f; color: white; padding: 20px; text-align: center; border-radius: 5px 5px 0 0; }
               .content { background: #f9f9f9; padding: 20px; border-radius: 0 0 5px 5px; }
-              .button { display: inline-block; padding: 12px 30px; background: #667eea; color: white; text-decoration: none; border-radius: 5px; margin: 20px 0; }
+              .button { display: inline-block; padding: 12px 30px; background: #0b5e3f; color: white; text-decoration: none; border-radius: 5px; margin: 20px 0; }
               .footer { text-align: center; margin-top: 20px; font-size: 12px; color: #999; }
               .warning { color: #d32f2f; font-weight: bold; }
             </style>
@@ -222,7 +277,7 @@ const sendPasswordResetEmail = async (email, resetToken, baseUrl) => {
               </div>
               <div class="content">
                 <p>Hi,</p>
-                <p>We received a request to reset your password for your HonestNeed account.</p>
+                <p>We received a request to reset your password for your Honest Need account.</p>
                 <p>Click the button below to reset your password. This link will expire in <strong>24 hours</strong>.</p>
                 
                 <center>
@@ -238,11 +293,11 @@ const sendPasswordResetEmail = async (email, resetToken, baseUrl) => {
                 
                 <p>
                   Best regards,<br>
-                  The HonestNeed Team
+                  The Honest Need Team
                 </p>
               </div>
               <div class="footer">
-                <p>&copy; 2026 HonestNeed. All rights reserved.</p>
+                <p>&copy; 2026 Honest Need. All rights reserved.</p>
                 <p>If you have questions, contact us at support@honestneed.com</p>
               </div>
             </div>
@@ -254,7 +309,7 @@ const sendPasswordResetEmail = async (email, resetToken, baseUrl) => {
         
         Hi,
         
-        We received a request to reset your password for your HonestNeed account.
+        We received a request to reset your password for your Honest Need account.
         
         Visit this link to reset your password (expires in 24 hours):
         ${resetLink}
@@ -262,7 +317,7 @@ const sendPasswordResetEmail = async (email, resetToken, baseUrl) => {
         If you didn't request a password reset, please ignore this email.
         
         Best regards,
-        The HonestNeed Team
+        The Honest Need Team
       `,
     };
 
@@ -310,7 +365,7 @@ const sendWelcomeEmail = async (email, displayName) => {
     const mailOptions = {
       from: process.env.SENDER_EMAIL || 'noreply@honestneed.com',
       to: email,
-      subject: 'Welcome to HonestNeed!',
+      subject: 'Welcome to Honest Need!',
       html: `
         <!DOCTYPE html>
         <html>
@@ -318,20 +373,20 @@ const sendWelcomeEmail = async (email, displayName) => {
             <style>
               body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
               .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-              .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 20px; text-align: center; border-radius: 5px 5px 0 0; }
+              .header { background: #0b5e3f; color: white; padding: 20px; text-align: center; border-radius: 5px 5px 0 0; }
               .content { background: #f9f9f9; padding: 20px; border-radius: 0 0 5px 5px; }
-              .button { display: inline-block; padding: 12px 30px; background: #667eea; color: white; text-decoration: none; border-radius: 5px; margin: 20px 0; }
+              .button { display: inline-block; padding: 12px 30px; background: #0b5e3f; color: white; text-decoration: none; border-radius: 5px; margin: 20px 0; }
               .footer { text-align: center; margin-top: 20px; font-size: 12px; color: #999; }
             </style>
           </head>
           <body>
             <div class="container">
               <div class="header">
-                <h1>Welcome to HonestNeed!</h1>
+                <h1>Welcome to Honest Need!</h1>
               </div>
               <div class="content">
                 <p>Hi ${displayName},</p>
-                <p>Thank you for joining HonestNeed! We're excited to have you as part of our community.</p>
+                <p>Thank you for joining Honest Need! We're excited to have you as part of our community.</p>
                 <p>You can now:</p>
                 <ul>
                   <li>Create and manage campaigns</li>
@@ -342,11 +397,11 @@ const sendWelcomeEmail = async (email, displayName) => {
                 
                 <p>
                   Best regards,<br>
-                  The HonestNeed Team
+                  The Honest Need Team
                 </p>
               </div>
               <div class="footer">
-                <p>&copy; 2026 HonestNeed. All rights reserved.</p>
+                <p>&copy; 2026 Honest Need. All rights reserved.</p>
               </div>
             </div>
           </body>
@@ -404,7 +459,7 @@ const sendDonationConfirmationEmail = async (email, donationData) => {
     const mailOptions = {
       from: process.env.SENDER_EMAIL || 'noreply@honestneed.com',
       to: email,
-      subject: `Donation Confirmed - HonestNeed`,
+      subject: `Donation Confirmed - Honest Need`,
       html: `
         <!DOCTYPE html>
         <html>
@@ -412,9 +467,9 @@ const sendDonationConfirmationEmail = async (email, donationData) => {
             <style>
               body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
               .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-              .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 20px; text-align: center; border-radius: 5px 5px 0 0; }
+              .header { background: #0b5e3f; color: white; padding: 20px; text-align: center; border-radius: 5px 5px 0 0; }
               .content { background: #f9f9f9; padding: 20px; border-radius: 0 0 5px 5px; }
-              .receipt { background: white; padding: 15px; border-left: 4px solid #667eea; margin: 20px 0; }
+              .receipt { background: white; padding: 15px; border-left: 4px solid #0b5e3f; margin: 20px 0; }
               .footer { text-align: center; margin-top: 20px; font-size: 12px; color: #999; }
             </style>
           </head>
@@ -440,11 +495,11 @@ const sendDonationConfirmationEmail = async (email, donationData) => {
                 
                 <p>
                   Best regards,<br>
-                  The HonestNeed Team
+                  The Honest Need Team
                 </p>
               </div>
               <div class="footer">
-                <p>&copy; 2026 HonestNeed. All rights reserved.</p>
+                <p>&copy; 2026 Honest Need. All rights reserved.</p>
               </div>
             </div>
           </body>
@@ -484,101 +539,11 @@ const sendDonationConfirmationEmail = async (email, donationData) => {
   }
 };
 
-/**
- * Send a "new message" notification email.
- * Best-effort: failures are logged but never thrown.
- *
- * @param {string} email - Recipient's email address
- * @param {Object} data
- * @param {string} [data.recipientName] - Recipient display name
- * @param {string} data.senderName - Sender display name
- * @param {string} data.preview - Short preview of the message body
- * @param {string} data.conversationId - Human-readable conversation id (for the link)
- */
-const sendNewMessageEmail = async (email, data) => {
-  try {
-    const { recipientName, senderName, preview, conversationId } = data;
-    const baseUrl = process.env.FRONTEND_URL || 'https://honestneed.com';
-    const conversationLink = `${baseUrl}/messages/${conversationId}`;
-
-    const mailOptions = {
-      from: process.env.SENDER_EMAIL || 'noreply@honestneed.com',
-      to: email,
-      subject: `New message from ${senderName} - HonestNeed`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-          <head>
-            <style>
-              body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
-              .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-              .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 20px; text-align: center; border-radius: 5px 5px 0 0; }
-              .content { background: #f9f9f9; padding: 20px; border-radius: 0 0 5px 5px; }
-              .preview { background: white; padding: 15px; border-left: 4px solid #667eea; margin: 20px 0; font-style: italic; }
-              .button { display: inline-block; background: #667eea; color: white; padding: 12px 24px; text-decoration: none; border-radius: 5px; margin-top: 10px; }
-              .footer { text-align: center; margin-top: 20px; font-size: 12px; color: #999; }
-            </style>
-          </head>
-          <body>
-            <div class="container">
-              <div class="header">
-                <h1>You have a new message</h1>
-              </div>
-              <div class="content">
-                <p>Hi ${recipientName || 'there'},</p>
-                <p><strong>${senderName}</strong> sent you a message on HonestNeed:</p>
-                <div class="preview">${preview}</div>
-                <a class="button" href="${conversationLink}">View &amp; Reply</a>
-                <p style="margin-top: 20px;">
-                  Best regards,<br>
-                  The HonestNeed Team
-                </p>
-              </div>
-              <div class="footer">
-                <p>&copy; 2026 HonestNeed. All rights reserved.</p>
-                <p>You can manage message notifications in your account settings.</p>
-              </div>
-            </div>
-          </body>
-        </html>
-      `,
-    };
-
-    // Routed through sendMail so it works under SendGrid (HTTPS) as well as
-    // SMTP — `transporter` is null when a SendGrid key is configured.
-    const info = await sendMail({
-      to: mailOptions.to,
-      subject: mailOptions.subject,
-      html: mailOptions.html,
-      text: mailOptions.text,
-    });
-
-    logger.info('New message email sent', {
-      email,
-      conversationId,
-      messageId: info.messageId || null,
-    });
-
-    return {
-      success: true,
-      messageId: info.messageId || null,
-    };
-  } catch (error) {
-    logger.warn('Failed to send new message email', {
-      email,
-      error: error.message,
-    });
-
-    return {
-      success: false,
-      error: error.message,
-    };
-  }
-};
-
 module.exports = {
+  emailReady,
+  sendEmailCheck,
+  sendSponsorEmail,
   sendPasswordResetEmail,
   sendWelcomeEmail,
   sendDonationConfirmationEmail,
-  sendNewMessageEmail,
 };

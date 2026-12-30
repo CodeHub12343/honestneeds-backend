@@ -119,14 +119,16 @@ async function handleHealthCheck(req, res) {
     const health = await getSystemHealth();
 
     // Use appropriate status code
-    const statusCode = health.status === 'healthy' ? 200 : 503;
+    // Only "down" when the database is. Hosts restart a server that answers
+    // 503, which would turn a slow spell into an outage.
+    const statusCode = health.dependencies.mongodb.connected ? 200 : 503;
 
     logger.debug('Health Check Requested', {
       status: health.status,
       statusCode,
     });
 
-    return res.status(statusCode).json(health);
+    return res.status(statusCode).json({ status: health.status, timestamp: health.timestamp });
   } catch (error) {
     logger.error('Health Check Error', {
       message: error.message,
@@ -137,7 +139,6 @@ async function handleHealthCheck(req, res) {
       status: 'critical',
       timestamp: new Date().toISOString(),
       error: 'Health check failed',
-      message: error.message,
     });
   }
 }

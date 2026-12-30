@@ -10,8 +10,9 @@
 
 const express = require('express');
 const businessController = require('../controllers/BusinessController');
-const { authMiddleware, requireAdmin } = require('../middleware/authMiddleware');
-const { createUploadMiddleware } = require('../middleware/uploadMiddleware');
+const { authMiddleware, optionalAuthMiddleware } = require('../middleware/authMiddleware');
+const { staff, PERMISSIONS } = require('../middleware/staff');
+const { createUploadMiddleware, readPaper } = require('../middleware/uploadMiddleware');
 
 const router = express.Router();
 
@@ -36,14 +37,15 @@ router.patch('/profile/me', authMiddleware, businessController.updateProfile);
 router.get('/analytics', authMiddleware, businessController.getAnalytics);
 router.get('/csr-report', authMiddleware, businessController.getCsrReport);
 
+router.post('/papers', authMiddleware, readPaper, businessController.uploadPaper);
 router.post('/verification', authMiddleware, businessController.submitVerification);
 
 // ── Admin / staff ──────────────────────────────────────────────
-router.get('/admin/verification/queue', requireAdmin, businessController.listVerificationQueue);
-router.post('/admin/verification/:submissionId/review', requireAdmin, businessController.reviewVerification);
-router.post('/admin/:businessId/suspension', requireAdmin, businessController.setSuspension);
+router.get('/admin/verification/queue', staff(PERMISSIONS.VERIFICATION_VIEW), businessController.listVerificationQueue);
+router.post('/admin/verification/:submissionId/review', staff(PERMISSIONS.VERIFICATION_ACT), businessController.reviewVerification);
+router.post('/admin/:businessId/suspension', staff(PERMISSIONS.VERIFICATION_ACT, PERMISSIONS.USER_MANAGE), businessController.setSuspension);
 
 // ── BU-01: Public profile page (keep LAST — greedy param) ──────
-router.get('/:idOrSlug', businessController.getPublicProfile);
+router.get('/:idOrSlug', optionalAuthMiddleware, businessController.getPublicProfile);
 
 module.exports = router;

@@ -56,6 +56,11 @@ const participantStateSchema = new mongoose.Schema(
       default: null,
     },
     // This participant has blocked the other participant
+    // Messages up to this moment were deleted by this person, for themselves only.
+    cleared_at: {
+      type: Date,
+      default: null,
+    },
     has_blocked: {
       type: Boolean,
       default: false,

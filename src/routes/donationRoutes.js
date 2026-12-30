@@ -1,9 +1,11 @@
 const express = require('express');
 const DonationController = require('../controllers/DonationController');
-const { authenticate, authorize } = require('../middleware/authMiddleware');
+const { authenticate } = require('../middleware/authMiddleware');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 const { validateInput } = require('../middleware/validation');
 const { donationLimiter, refundLimiter, publicApiLimiter } = require('../middleware/rateLimiter');
 
+const { ownerOnly } = require('../utils/campaignAccess');
 const router = express.Router();
 
 /**
@@ -27,7 +29,7 @@ const router = express.Router();
  */
 router.get(
   '/stats',
-  authenticate,
+  staff(PERMISSIONS.FINANCE_VIEW),
   DonationController.getDonationStats
 );
 
@@ -41,7 +43,7 @@ router.get(
  */
 router.get(
   '/monthly-breakdown',
-  authenticate,
+  staff(PERMISSIONS.FINANCE_VIEW),
   DonationController.getMonthlyBreakdown
 );
 
@@ -71,8 +73,7 @@ router.get(
  */
 router.get(
   '/export',
-  authenticate,
-  authorize(['admin']),
+  staff(PERMISSIONS.FINANCE_VIEW),
   DonationController.exportDonations
 );
 
@@ -84,11 +85,7 @@ router.get(
  * @query startDate, endDate, limit
  * @returns {200} User's donation history
  */
-router.get(
-  '/history',
-  authenticate,
-  DonationController.getDonationHistory
-);
+router.get('/history', authenticate, DonationController.listDonations);
 
 /**
  * GET /donations/fees/statement
@@ -147,7 +144,7 @@ router.get(
  */
 router.get(
   '/campaigns/:campaignId/donations',
-  authenticate,
+  ownerOnly,
   DonationController.getCampaignDonations
 );
 
@@ -162,7 +159,7 @@ router.get(
  */
 router.get(
   '/campaigns/:campaignId/donations/analytics',
-  authenticate,
+  ownerOnly,
   DonationController.getCampaignDonationAnalytics
 );
 
@@ -202,7 +199,6 @@ router.post(
 router.post(
   '/:donationId/refund',
   authenticate,
-  refundLimiter, // ✅ NEW: Rate limiting for refund requests
   DonationController.refundDonation
 );
 
@@ -282,41 +278,6 @@ router.post(
 // ERROR HANDLING MIDDLEWARE
 // ============================================================================
 
-/**
- * Error handling middleware for this router
- */
-router.use((error, req, res, next) => {
-  console.error('Donation Route Error:', error);
-  
-  if (error.name === 'ValidationError') {
-    return res.status(400).json({
-      success: false,
-      error: 'VALIDATION_FAILED',
-      message: error.message
-    });
-  }
-  
-  if (error.statusCode === 404) {
-    return res.status(404).json({
-      success: false,
-      error: 'NOT_FOUND',
-      message: error.message
-    });
-  }
-
-  if (error.statusCode === 403) {
-    return res.status(403).json({
-      success: false,
-      error: 'FORBIDDEN',
-      message: error.message
-    });
-  }
-  
-  res.status(500).json({
-    success: false,
-    error: 'INTERNAL_ERROR',
-    message: 'An internal server error occurred'
-  });
-});
+// Errors go to the shared handler in app.js, which answers with the right status.
 
 module.exports = router;

@@ -145,7 +145,9 @@ router.post('/preferences', authMiddleware, async (req, res) => {
 router.get('/activity', authMiddleware, async (req, res) => {
   try {
     const userId = req.user?.id;
-    const { limit = 20, offset = 0, filter } = req.query;
+    const { filter } = req.query;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
+    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
     if (!userId) {
       return res.status(401).json({
@@ -156,8 +158,8 @@ router.get('/activity', authMiddleware, async (req, res) => {
 
     const activities = await ActivityFeedService.getRecentActivity(
       userId,
-      parseInt(limit),
-      parseInt(offset),
+      limit,
+      offset,
       filter
     );
 
@@ -167,8 +169,8 @@ router.get('/activity', authMiddleware, async (req, res) => {
       success: true,
       data: activities,
       pagination: {
-        limit: parseInt(limit),
-        offset: parseInt(offset),
+        limit: limit,
+        offset: offset,
         total: activities.length,
       },
       unreadCount,

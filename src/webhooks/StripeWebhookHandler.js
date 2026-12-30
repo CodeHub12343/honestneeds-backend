@@ -40,26 +40,32 @@ class StripeWebhookHandler {
       });
     }
 
-    // Handle different event types
-    switch (event.type) {
-      case 'checkout.session.completed':
-        await this.handleCheckoutSessionCompleted(event.data.object);
-        break;
+    try {
+      // Handle different event types
+      switch (event.type) {
+        case 'checkout.session.completed':
+          await this.handleCheckoutSessionCompleted(event.data.object);
+          break;
 
-      case 'charge.succeeded':
-        await this.handleChargeSucceeded(event.data.object);
-        break;
+        case 'charge.succeeded':
+          await this.handleChargeSucceeded(event.data.object);
+          break;
 
-      case 'charge.failed':
-        await this.handleChargeFailed(event.data.object);
-        break;
+        case 'charge.failed':
+          await this.handleChargeFailed(event.data.object);
+          break;
 
-      case 'customer.subscription.deleted':
-        await this.handleSubscriptionDeleted(event.data.object);
-        break;
+        case 'customer.subscription.deleted':
+          await this.handleSubscriptionDeleted(event.data.object);
+          break;
 
-      default:
-        winstonLogger.debug('Unhandled event type', { type: event.type });
+        default:
+          winstonLogger.debug('Unhandled event type', { type: event.type });
+      }
+    } catch (error) {
+      // Anything but a success answer makes Stripe send it again later.
+      winstonLogger.error('A Stripe message could not be handled', { type: event.type, id: event.id, error: error.message });
+      return res.status(500).json({ success: false, message: 'Could not handle this event yet' });
     }
 
     // Acknowledge receipt of webhook
@@ -196,6 +202,7 @@ class StripeWebhookHandler {
         error: error.message,
         sessionId: session.id,
       });
+      throw error;
     }
   }
 
@@ -331,59 +338,11 @@ class StripeWebhookHandler {
     }
   }
 
-  /**
-   * Handle successful sponsorship checkout session
-   */
+  /** A sponsorship was paid for. Harmless if Stripe says so twice. */
   async handleSponsorshipCheckoutCompleted(session) {
-    try {
-      const { sponsorshipId } = session.metadata || {};
-      if (!sponsorshipId) {
-        winstonLogger.warn('Missing sponsorshipId in sponsorship checkout metadata', {
-          sessionId: session.id,
-        });
-        return;
-      }
-
-      const Sponsorship = require('../models/Sponsorship');
-      const sponsorship = await Sponsorship.findById(sponsorshipId);
-
-      if (!sponsorship) {
-        winstonLogger.error('Sponsorship not found for webhook session', {
-          sponsorshipId,
-          sessionId: session.id,
-        });
-        return;
-      }
-
-      // Check if already processed
-      if (sponsorship.status !== 'pending_payment') {
-        winstonLogger.info('Sponsorship webhook already processed or invalid status', {
-          sponsorshipId,
-          status: sponsorship.status,
-        });
-        return;
-      }
-
-      // Update status and verify payment
-      sponsorship.status = 'pending_onboarding';
-      sponsorship.paymentVerifiedByAdmin = true;
-      sponsorship.stripeSessionId = session.id;
-      sponsorship.stripePaymentIntentId = session.payment_intent;
-
-      await sponsorship.save();
-
-      winstonLogger.info('✅ Sponsorship payment succeeded and verified via webhook', {
-        sponsorshipId,
-        stripeSessionId: session.id,
-        paymentIntentId: session.payment_intent,
-      });
-    } catch (error) {
-      winstonLogger.error('Error handling sponsorship checkout completion', {
-        error: error.message,
-        stack: error.stack,
-        sessionId: session.id,
-      });
-    }
+    const { sponsorshipId } = session.metadata || {};
+    if (!sponsorshipId || session.payment_status !== 'paid') return;
+    await require('../services/SponsorshipService').markPaid(sponsorshipId, { sessionId: session.id, paymentIntent: session.payment_intent });
   }
 }
 

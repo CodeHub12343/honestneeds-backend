@@ -18,7 +18,7 @@ const aiConfig = require('../config/ai');
 const AIModerationResult = require('../models/AIModerationResult');
 const winstonLogger = require('../utils/winstonLogger');
 
-const TARGET_TYPES = ['campaign', 'campaign_update', 'comment', 'message', 'prayer', 'profile', 'image', 'other'];
+const TARGET_TYPES = ['campaign', 'campaign_update', 'comment', 'message', 'prayer', 'profile', 'image', 'community_post', 'community_comment', 'other'];
 
 // Minimal deterministic safety net for the AI-unavailable path.
 const HARD_BLOCK_PATTERNS = [
@@ -29,6 +29,16 @@ const HARD_BLOCK_PATTERNS = [
   /\bchild\s*porn\b/i,
 ];
 const SPAM_PATTERNS = [/\b(viagra|cialis)\b/i, /\bfree money\b/i, /\bclick here to win\b/i, /https?:\/\/\S+/gi];
+
+// Someone is waiting for their words to post, so the AI gets a few seconds.
+const AI_WAIT_MS = 5000;
+const soonEnough = (work) => {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The AI took too long')), AI_WAIT_MS);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+};
 
 class AIModerationService {
   /**
@@ -49,15 +59,18 @@ class AIModerationService {
     if (!TARGET_TYPES.includes(targetType)) targetType = 'other';
 
     let result;
+    let aiFailed = false;
     try {
-      result = await this.classify(content);
+      result = await soonEnough(this.classify(content));
     } catch (error) {
-      if (error instanceof AIUnavailableError) {
+      if (error instanceof AIUnavailableError && !error.busy) {
         result = this.heuristicClassify(content);
       } else {
-        winstonLogger.error('AI moderation failed; failing open', { error: error.message });
-        // Fail open (approve) but flag for review so nothing is lost.
-        result = { risk_score: 0, categories: {}, reasons: ['moderation_error'], flagged_terms: [], decision: 'flagged', model: null };
+        // Used up, slow or broken: go by our own word rules rather than hiding
+        // everything people write. Staff still see it in their list.
+        winstonLogger.error('AI moderation failed; using our own rules', { error: String(error.message).slice(0, 300) });
+        result = this.heuristicClassify(content);
+        aiFailed = true;
       }
     }
 
@@ -73,11 +86,11 @@ class AIModerationService {
           decision,
           risk_score: result.risk_score,
           categories: result.categories || {},
-          reasons: result.reasons || [],
+          reasons: aiFailed ? [...(result.reasons || []), 'moderation_error'] : result.reasons || [],
           flagged_terms: result.flagged_terms || [],
           model: result.model || null,
           automated: true,
-          review_status: decision === 'approved' ? 'none' : 'pending',
+          review_status: decision === 'approved' && !aiFailed ? 'none' : 'pending',
         });
         result.id = doc._id;
       } catch (persistErr) {
@@ -245,6 +258,17 @@ scams/spam. List concrete reasons and any specific flagged terms.`,
     doc.review_notes = notes;
     doc.reviewed_at = new Date();
     await doc.save();
+    // Agreeing with the check takes a community post or comment down.
+    if (decision === 'upheld' && doc.target_id && ['community_post', 'community_comment'].includes(doc.target_type)) {
+      const feed = require('./CommunityFeedService');
+      const act = { actorId: reviewerId, isAdmin: true };
+      await (doc.target_type === 'community_post'
+        ? feed.softDelete({ postId: doc.target_id, ...act })
+        : feed.deleteComment({ commentId: doc.target_id, ...act })
+      ).catch((err) => {
+        if (err.statusCode !== 404) throw err; // already gone
+      });
+    }
     return doc.toObject();
   }
 }

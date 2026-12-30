@@ -3,6 +3,7 @@
  * Tracks all withdrawal requests and their processing status
  */
 
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 const withdrawalSchema = new mongoose.Schema(
@@ -28,7 +29,6 @@ const withdrawalSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'PaymentMethod',
       required: true,
-      index: true
     },
 
     // Status lifecycle
@@ -136,7 +136,7 @@ const withdrawalSchema = new mongoose.Schema(
       user_name: String,
       payment_type: String, // stripe, bank_transfer, paypal, mobile_money
       currency: { type: String, default: 'USD' },
-      ip_address: String,
+      ip_address: { type: String, set: hideAddress },
       user_agent: String
     },
 
@@ -282,7 +282,7 @@ withdrawalSchema.statics.findByUser = function(userId, options = {}) {
  */
 withdrawalSchema.statics.getUserStats = async function(userId) {
   const stats = await this.aggregate([
-    { $match: { user_id: mongoose.Types.ObjectId(userId) } },
+    { $match: { user_id: new mongoose.Types.ObjectId(userId) } },
     {
       $group: {
         _id: null,

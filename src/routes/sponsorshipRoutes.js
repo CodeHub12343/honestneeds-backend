@@ -17,7 +17,8 @@
 
 const express = require('express');
 const SponsorshipController = require('../controllers/SponsorshipController');
-const { authenticate, authorize, optionalAuthMiddleware } = require('../middleware/authMiddleware');
+const { authenticate, optionalAuthMiddleware } = require('../middleware/authMiddleware');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 
 const router = express.Router();
 
@@ -44,7 +45,7 @@ router.post('/create', optionalAuthMiddleware, SponsorshipController.createSpons
  * PATCH /api/sponsorships/:id/onboard
  * Complete sponsor onboarding questionnaire
  */
-router.patch('/:id/onboard', SponsorshipController.onboardSponsorship);
+router.patch('/:id/onboard', optionalAuthMiddleware, SponsorshipController.onboardSponsorship);
 
 // ═══════════════════════════════════════════════════════════════
 // ADMIN ENDPOINTS (auth + admin role required)
@@ -54,25 +55,25 @@ router.patch('/:id/onboard', SponsorshipController.onboardSponsorship);
  * GET /api/sponsorships/admin
  * All sponsorships with stats (admin only)
  */
-router.get('/admin', authenticate, authorize(['admin']), SponsorshipController.getAdminSponsors);
+router.get('/admin', staff(PERMISSIONS.FINANCE_VIEW), SponsorshipController.getAdminSponsors);
 
 /**
  * PATCH /api/sponsorships/:id/admin-verify
  * Admin verifies payment
  */
-router.patch('/:id/admin-verify', authenticate, authorize(['admin']), SponsorshipController.adminVerifyPayment);
+router.patch('/:id/admin-verify', staff(PERMISSIONS.FINANCE_ACT), SponsorshipController.adminVerifyPayment);
 
 /**
  * PATCH /api/sponsorships/:id/complete-task
  * Admin marks a task as complete
  */
-router.patch('/:id/complete-task', authenticate, authorize(['admin']), SponsorshipController.completeAdminTask);
+router.patch('/:id/complete-task', staff(PERMISSIONS.FINANCE_ACT), SponsorshipController.completeAdminTask);
 
 /**
  * PATCH /api/sponsorships/:id/suspend
  * Admin toggles suspend/active
  */
-router.patch('/:id/suspend', authenticate, authorize(['admin']), SponsorshipController.suspendSponsorship);
+router.patch('/:id/suspend', staff(PERMISSIONS.FINANCE_ACT), SponsorshipController.suspendSponsorship);
 
 // ═══════════════════════════════════════════════════════════════
 // PUBLIC SINGLE DETAIL ENDPOINT (must come after named routes)
@@ -82,36 +83,12 @@ router.patch('/:id/suspend', authenticate, authorize(['admin']), SponsorshipCont
  * GET /api/sponsorships/:id
  * Single sponsorship detail
  */
-router.get('/:id', SponsorshipController.getSponsorshipById);
+router.get('/:id', optionalAuthMiddleware, SponsorshipController.getSponsorshipById);
 
 // ═══════════════════════════════════════════════════════════════
 // ERROR HANDLING
 // ═══════════════════════════════════════════════════════════════
 
-router.use((error, req, res, _next) => {
-  console.error('Sponsorship Route Error:', error);
-
-  if (error.name === 'ValidationError') {
-    return res.status(400).json({
-      success: false,
-      error: 'VALIDATION_FAILED',
-      message: error.message,
-    });
-  }
-
-  if (error.name === 'CastError' && error.kind === 'ObjectId') {
-    return res.status(400).json({
-      success: false,
-      error: 'INVALID_ID',
-      message: 'Invalid sponsorship ID format',
-    });
-  }
-
-  res.status(500).json({
-    success: false,
-    error: 'INTERNAL_ERROR',
-    message: 'An internal server error occurred',
-  });
-});
+// Errors go to the shared handler in app.js, which answers with the right status.
 
 module.exports = router;

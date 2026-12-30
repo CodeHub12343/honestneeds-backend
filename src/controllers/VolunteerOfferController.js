@@ -18,7 +18,7 @@ const {
  * POST /volunteers/offers
  * Create new volunteer offer
  */
-exports.createOffer = async (req, res) => {
+exports.createOffer = async (req, res, next) => {
   try {
     const volunteerId = req.user.id;
     const validation = validateCreateVolunteerOffer(req.body);
@@ -26,8 +26,10 @@ exports.createOffer = async (req, res) => {
       return res.status(400).json(validation);
     }
 
-    const offer = await volunteerService.createOffer(volunteerId, validation.data.campaignId, validation.data);
-    const transformedOffer = volunteerService.transformOfferForAPI(offer);
+    const campaignId = await resolveCampaignObjectId(validation.data.campaignId);
+    if (!campaignId) return res.status(404).json({ success: false, message: 'We couldn’t find that campaign' });
+    const offer = await volunteerService.createOffer(volunteerId, campaignId, validation.data);
+    const transformedOffer = volunteerService.transformOfferForAPI(offer, req.user.id);
     
     return res.status(201).json({
       success: true,
@@ -35,14 +37,7 @@ exports.createOffer = async (req, res) => {
       message: 'Volunteer offer created successfully',
     });
   } catch (error) {
-    logger.error('Error creating volunteer offer', { error: error.message, userId: req.user.id });
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      error: error.code || 'ERROR',
-      message: error.message,
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -50,7 +45,7 @@ exports.createOffer = async (req, res) => {
  * GET /campaigns/:id/volunteer-offers
  * Get volunteer offers for a campaign
  */
-exports.getCampaignOffers = async (req, res) => {
+exports.getCampaignOffers = async (req, res, next) => {
   try {
     const validation = validateGetCampaignVolunteers({
       campaignId: req.params.id,
@@ -73,7 +68,7 @@ exports.getCampaignOffers = async (req, res) => {
     }
 
     const result = await volunteerService.getCampaignOffers(campaignObjectId, validation.data);
-    const transformedData = result.data.map(offer => volunteerService.transformOfferForAPI(offer));
+    const transformedData = result.data.map(offer => volunteerService.transformOfferForAPI(offer, req.user.id));
     
     return res.status(200).json({
       success: true,
@@ -81,13 +76,7 @@ exports.getCampaignOffers = async (req, res) => {
       pagination: result.pagination,
     });
   } catch (error) {
-    logger.error('Error getting campaign offers', { error: error.message });
-    return res.status(500).json({
-      success: false,
-      error: 'ERROR',
-      message: error.message,
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -95,29 +84,22 @@ exports.getCampaignOffers = async (req, res) => {
  * GET /volunteers/offers/:offerId
  * Get volunteer offer detail
  */
-exports.getOfferDetail = async (req, res) => {
+exports.getOfferDetail = async (req, res, next) => {
   try {
     const validation = validateGetVolunteerOffer({ offerId: req.params.offerId });
     if (!validation.success) {
       return res.status(400).json(validation);
     }
 
-    const offer = await volunteerService.getOfferDetail(validation.data.offerId);
-    const transformedOffer = volunteerService.transformOfferForAPI(offer);
+    const offer = await volunteerService.getOfferDetail(validation.data.offerId, req.user.id, !!req.user.roles?.includes('admin'));
+    const transformedOffer = volunteerService.transformOfferForAPI(offer, req.user.id);
     
     return res.status(200).json({
       success: true,
       data: transformedOffer,
     });
   } catch (error) {
-    logger.error('Error getting offer detail', { error: error.message });
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      error: error.code || 'ERROR',
-      message: error.message,
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -125,9 +107,9 @@ exports.getOfferDetail = async (req, res) => {
  * PATCH /volunteers/offers/:offerId/accept
  * Accept volunteer offer
  */
-exports.acceptOffer = async (req, res) => {
+exports.acceptOffer = async (req, res, next) => {
   try {
-    const validation = validateAcceptVolunteerOffer({ offerId: req.params.offerId, ...req.body });
+    const validation = validateAcceptVolunteerOffer({ ...req.body, offerId: req.params.offerId });
     if (!validation.success) {
       return res.status(400).json(validation);
     }
@@ -135,9 +117,9 @@ exports.acceptOffer = async (req, res) => {
     const offer = await volunteerService.acceptOffer(
       validation.data.offerId,
       req.user.id,
-      validation.data.startDate ? new Date(validation.data.startDate) : new Date()
+      validation.data.notes
     );
-    const transformedOffer = volunteerService.transformOfferForAPI(offer);
+    const transformedOffer = volunteerService.transformOfferForAPI(offer, req.user.id);
     
     return res.status(200).json({
       success: true,
@@ -145,14 +127,7 @@ exports.acceptOffer = async (req, res) => {
       message: 'Volunteer offer accepted successfully',
     });
   } catch (error) {
-    logger.error('Error accepting offer', { error: error.message });
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      error: error.code || 'ERROR',
-      message: error.message,
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -160,9 +135,9 @@ exports.acceptOffer = async (req, res) => {
  * PATCH /volunteers/offers/:offerId/decline
  * Decline volunteer offer
  */
-exports.declineOffer = async (req, res) => {
+exports.declineOffer = async (req, res, next) => {
   try {
-    const validation = validateDeclineVolunteerOffer({ offerId: req.params.offerId, ...req.body });
+    const validation = validateDeclineVolunteerOffer({ ...req.body, offerId: req.params.offerId });
     if (!validation.success) {
       return res.status(400).json(validation);
     }
@@ -172,7 +147,7 @@ exports.declineOffer = async (req, res) => {
       req.user.id,
       validation.data.reason
     );
-    const transformedOffer = volunteerService.transformOfferForAPI(offer);
+    const transformedOffer = volunteerService.transformOfferForAPI(offer, req.user.id);
     
     return res.status(200).json({
       success: true,
@@ -180,14 +155,7 @@ exports.declineOffer = async (req, res) => {
       message: 'Volunteer offer declined successfully',
     });
   } catch (error) {
-    logger.error('Error declining offer', { error: error.message });
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      error: error.code || 'ERROR',
-      message: error.message,
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -195,9 +163,9 @@ exports.declineOffer = async (req, res) => {
  * PATCH /volunteers/offers/:offerId/complete
  * Complete volunteer offer
  */
-exports.completeOffer = async (req, res) => {
+exports.completeOffer = async (req, res, next) => {
   try {
-    const validation = validateCompleteVolunteerOffer({ offerId: req.params.offerId, ...req.body });
+    const validation = validateCompleteVolunteerOffer({ ...req.body, offerId: req.params.offerId });
     if (!validation.success) {
       return res.status(400).json(validation);
     }
@@ -206,9 +174,9 @@ exports.completeOffer = async (req, res) => {
       validation.data.offerId,
       req.user.id,
       validation.data.actualHours,
-      validation.data.completionNotes
+      validation.data.notes
     );
-    const transformedOffer = volunteerService.transformOfferForAPI(offer);
+    const transformedOffer = volunteerService.transformOfferForAPI(offer, req.user.id);
     
     return res.status(200).json({
       success: true,
@@ -216,14 +184,7 @@ exports.completeOffer = async (req, res) => {
       message: 'Volunteer offer completed successfully',
     });
   } catch (error) {
-    logger.error('Error completing offer', { error: error.message });
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      error: error.code || 'ERROR',
-      message: error.message,
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -231,7 +192,7 @@ exports.completeOffer = async (req, res) => {
  * GET /volunteers/my-offers
  * Get current user's volunteer offers
  */
-exports.getMyOffers = async (req, res) => {
+exports.getMyOffers = async (req, res, next) => {
   try {
     const validation = validateGetMyOffers(req.query);
     if (!validation.success) {
@@ -241,17 +202,11 @@ exports.getMyOffers = async (req, res) => {
     const result = await volunteerService.getMyOffers(req.user.id, validation.data);
     return res.status(200).json({
       success: true,
-      data: result.data,
+      data: result.data.map((offer) => volunteerService.transformOfferForAPI(offer, req.user.id)),
       pagination: result.pagination,
     });
   } catch (error) {
-    logger.error('Error getting my offers', { error: error.message });
-    return res.status(500).json({
-      success: false,
-      error: 'ERROR',
-      message: error.message,
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -259,7 +214,7 @@ exports.getMyOffers = async (req, res) => {
  * GET /campaigns/:id/volunteer-metrics
  * Get volunteer metrics for campaign
  */
-exports.getVolunteerMetrics = async (req, res) => {
+exports.getVolunteerMetrics = async (req, res, next) => {
   try {
     const validation = validateGetVolunteerMetrics({ campaignId: req.params.id });
     if (!validation.success) {
@@ -272,13 +227,7 @@ exports.getVolunteerMetrics = async (req, res) => {
       data: metrics,
     });
   } catch (error) {
-    logger.error('Error getting volunteer metrics', { error: error.message });
-    return res.status(500).json({
-      success: false,
-      error: 'ERROR',
-      message: error.message,
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -286,9 +235,9 @@ exports.getVolunteerMetrics = async (req, res) => {
  * POST /volunteers/offers/:id/review
  * Add review to completed offer
  */
-exports.addReview = async (req, res) => {
+exports.addReview = async (req, res, next) => {
   try {
-    const validation = validateAddVolunteerReview({ offerId: req.params.id, ...req.body });
+    const validation = validateAddVolunteerReview({ ...req.body, offerId: req.params.id });
     if (!validation.success) {
       return res.status(400).json(validation);
     }
@@ -304,14 +253,7 @@ exports.addReview = async (req, res) => {
       message: 'Review added successfully',
     });
   } catch (error) {
-    logger.error('Error adding review', { error: error.message });
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      error: error.code || 'ERROR',
-      message: error.message,
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -319,9 +261,9 @@ exports.addReview = async (req, res) => {
  * POST /volunteers/offers/:id/feedback
  * Add feedback to completed offer
  */
-exports.addFeedback = async (req, res) => {
+exports.addFeedback = async (req, res, next) => {
   try {
-    const validation = validateAddVolunteerFeedback({ offerId: req.params.id, ...req.body });
+    const validation = validateAddVolunteerFeedback({ ...req.body, offerId: req.params.id });
     if (!validation.success) {
       return res.status(400).json(validation);
     }
@@ -337,14 +279,7 @@ exports.addFeedback = async (req, res) => {
       message: 'Feedback added successfully',
     });
   } catch (error) {
-    logger.error('Error adding feedback', { error: error.message });
-    const statusCode = error.statusCode || 500;
-    return res.status(statusCode).json({
-      success: false,
-      error: error.code || 'ERROR',
-      message: error.message,
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -352,7 +287,7 @@ exports.addFeedback = async (req, res) => {
  * GET /volunteers/statistics
  * Get platform volunteer statistics
  */
-exports.getPlatformStatistics = async (req, res) => {
+exports.getPlatformStatistics = async (req, res, next) => {
   try {
     const stats = await volunteerService.getPlatformStatistics();
     return res.status(200).json({
@@ -360,12 +295,6 @@ exports.getPlatformStatistics = async (req, res) => {
       data: stats,
     });
   } catch (error) {
-    logger.error('Error getting platform statistics', { error: error.message });
-    return res.status(500).json({
-      success: false,
-      error: 'ERROR',
-      message: error.message,
-      statusCode: 500,
-    });
+    return next(error);
   }
 };

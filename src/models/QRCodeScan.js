@@ -1,3 +1,4 @@
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 /**
@@ -59,9 +60,8 @@ const QRCodeScanSchema = new mongoose.Schema(
     },
 
     ip_address: {
-      type: String,
+      type: String, set: hideAddress,
       required: [true, 'IP address is required'],
-      // Hashed in production for privacy
     },
 
     user_agent: {

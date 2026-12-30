@@ -19,6 +19,7 @@
  *   check used by VideoRewardService (Phase 6).
  */
 
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 const VERIFICATION_STATUSES = ['pending_verification', 'verified', 'rejected'];
@@ -73,7 +74,7 @@ const videoShareSchema = new mongoose.Schema(
     reward_status: { type: String, enum: REWARD_STATUSES, default: 'none' },
 
     // Request context for fraud review.
-    ip_address: { type: String, default: null },
+    ip_address: { type: String, set: hideAddress, default: null },
     user_agent: { type: String, default: null },
   },
   {

@@ -53,15 +53,20 @@ exports.verifyPhone = async (req, res, next) => {
   }
 };
 
-/**
- * POST /api/verification/email/confirm
- * Marks the authenticated user's email as verified (sync from email flow).
- * Body: { verified? = true }
- */
+/** POST /api/verification/email/send: emails them a link to confirm */
+exports.sendEmail = async (req, res, next) => {
+  try {
+    const data = await VerificationService.sendEmailLink(req.user.id, req.headers.origin);
+    res.status(200).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** POST /api/verification/email/confirm { token } from the emailed link */
 exports.confirmEmail = async (req, res, next) => {
   try {
-    const verified = req.body.verified === undefined ? true : !!req.body.verified;
-    const data = await VerificationService.markEmailVerified(req.user.id, verified);
+    const data = await VerificationService.confirmEmailLink(req.body?.token);
     res.status(200).json({ success: true, data });
   } catch (error) {
     next(error);

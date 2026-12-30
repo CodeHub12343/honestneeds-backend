@@ -14,7 +14,7 @@ const aiModerationResultSchema = new mongoose.Schema(
     target_type: {
       type: String,
       required: true,
-      enum: ['campaign', 'campaign_update', 'comment', 'message', 'prayer', 'profile', 'image', 'other'],
+      enum: ['campaign', 'campaign_update', 'comment', 'message', 'prayer', 'profile', 'image', 'community_post', 'community_comment', 'other'],
       index: true,
     },
     target_id: { type: String, default: null, index: true },

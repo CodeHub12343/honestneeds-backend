@@ -1,89 +1,12 @@
 /**
- * Metrics & Analytics Routes
- * Comprehensive API endpoints for all analytics and reporting features
- * 
- * Base: /api/analytics
+ * Figures for an organizer's dashboard. Base: /api/metrics
+ * (The older per-campaign statistics here were never used by the app, several
+ * no longer worked, and one gave any member predictions about another. They
+ * were removed; the results page reads /api/campaigns/:id/analytics.)
  */
-
 const express = require('express');
 const router = express.Router();
-const MetricsController = require('../controllers/MetricsController');
-const { authMiddleware, authorizeRoles } = require('../middleware/authMiddleware');
-
-/**
- * TIME-SERIES ANALYTICS
- * Historical data aggregated by time period
- */
-router.get('/campaigns/:id/time-series', authMiddleware, async (req, res) => {
-  await MetricsController.getTimeSeriesAnalytics(req, res);
-});
-
-/**
- * TREND ANALYSIS
- * Growth direction, momentum, forecasting
- */
-router.get('/campaigns/:id/trends', authMiddleware, async (req, res) => {
-  await MetricsController.getTrendAnalytics(req, res);
-});
-
-/**
- * COHORT ANALYSIS
- * Supporter groups by acquisition period/channel
- * Shows retention, lifetime value, performance
- */
-router.get('/campaigns/:id/cohorts', authMiddleware, async (req, res) => {
-  await MetricsController.getCohortAnalytics(req, res);
-});
-
-/**
- * PREDICTIVE ANALYTICS
- * Forecast performance, success probability, budget timeline
- */
-router.get('/campaigns/:id/predict', authMiddleware, async (req, res) => {
-  await MetricsController.getPredictiveAnalytics(req, res);
-});
-
-/**
- * COMPREHENSIVE ANALYTICS DASHBOARD
- * Combines all analytics in one call
- * Query: ?days=30 (7, 14, 30, 60, 90)
- */
-router.get('/campaigns/:id/comprehensive', authMiddleware, async (req, res) => {
-  await MetricsController.getComprehensiveAnalytics(req, res);
-});
-
-/**
- * SUPPORTER-LEVEL ANALYTICS
- * Trends in earnings by individual supporter
- */
-router.get('/user/trends', authMiddleware, async (req, res) => {
-  await MetricsController.getUserTrendAnalytics(req, res);
-});
-
-/**
- * ACQUISITION COHORTS
- * All supporters grouped by acquisition period
- */
-router.get('/user/cohorts', authMiddleware, authorizeRoles('admin'), async (req, res) => {
-  await MetricsController.getUserCohortAnalytics(req, res);
-});
-
-/**
- * SUPPORTER ACTIVITY PREDICTION
- * Will this supporter continue engaging?
- */
-router.get('/user/:id/activity-predict', authMiddleware, async (req, res) => {
-  await MetricsController.predictSupporterActivity(req, res);
-});
-
-/**
- * DATA EXPORT
- * Download analytics as CSV or JSON
- * Query: ?format=csv|json
- */
-router.get('/export', authMiddleware, authorizeRoles('admin', 'creator'), async (req, res) => {
-  await MetricsController.exportAnalytics(req, res);
-});
+const { authMiddleware } = require('../middleware/authMiddleware');
 
 /**
  * CREATOR ANALYTICS DASHBOARD
@@ -92,13 +15,6 @@ router.get('/export', authMiddleware, authorizeRoles('admin', 'creator'), async 
  */
 router.get('/creator/dashboard', authMiddleware, async (req, res) => {
   try {
-    console.log('🔍 [METRICS] /creator/dashboard hit', {
-      path: req.path,
-      method: req.method,
-      user: req.user ? req.user.id : 'NO_USER',
-      query: req.query,
-    });
-    
     const userId = req.user.id;
     const { startDate, endDate } = req.query;
 
@@ -108,7 +24,7 @@ router.get('/creator/dashboard', authMiddleware, async (req, res) => {
 
     // Get creator's campaigns
     const Campaign = require('../models/Campaign');
-    const campaigns = await Campaign.find({ creator_id: userId });
+    const campaigns = await Campaign.find({ creator_id: userId, is_deleted: { $ne: true } });
     const campaignIds = campaigns.map(c => c._id);
 
     if (campaignIds.length === 0) {
@@ -328,8 +244,6 @@ router.get('/creator/dashboard', authMiddleware, async (req, res) => {
   }
 });
 
-// ── Helper functions ──────────────────────────────────────────────────────
-
 /**
  * Build a daily time-series across [startDate, endDate]. Emits both the legacy
  * keys (value/count/donorCount — consumed by the dashboard) and the analytics
@@ -456,7 +370,7 @@ function buildTopCampaigns(campaigns, donations) {
     .map(c => {
       const id = String(c._id);
       const raised = Math.round((raisedById[id] || 0) * 100) / 100;
-      const goal = (c.goal || 0) / 100; // goal stored in cents
+      const goal = (c.goals || []).filter((g) => g.goal_type === 'fundraising').reduce((n, g) => n + (g.target_amount || 0), 0) / 100;
       return {
         _id: id,
         title: c.title,
@@ -646,154 +560,5 @@ function buildRecommendations(m) {
 
   return recs;
 }
-
-/**
- * PLATFORM TRENDS (from existing implementation)
- * Which channels are trending?
- */
-router.get(
-  '/campaigns/:id/platform-trends',
-  authMiddleware,
-  async (req, res) => {
-    try {
-      const { id: campaignId } = req.params;
-      const { days = 30 } = req.query;
-
-      const TrendAnalysisService = require('../services/TrendAnalysisService');
-      const platformTrends = await TrendAnalysisService.getPlatformTrendAnalysis(
-        campaignId,
-        parseInt(days)
-      );
-
-      res.status(200).json({
-        success: true,
-        data: platformTrends,
-      });
-    } catch (error) {
-      res.status(500).json({
-        success: false,
-        error: error.message,
-      });
-    }
-  }
-);
-
-/**
- * SEASONAL ANALYSIS
- * Best days/times for engagement
- */
-router.get(
-  '/campaigns/:id/seasonal',
-  authMiddleware,
-  async (req, res) => {
-    try {
-      const { id: campaignId } = req.params;
-      const { days = 60 } = req.query;
-
-      const TrendAnalysisService = require('../services/TrendAnalysisService');
-      const seasonal = await TrendAnalysisService.getSeasonalTrendAnalysis(
-        campaignId,
-        parseInt(days)
-      );
-
-      res.status(200).json({
-        success: true,
-        data: seasonal,
-      });
-    } catch (error) {
-      res.status(500).json({
-        success: false,
-        error: error.message,
-      });
-    }
-  }
-);
-
-/**
- * PERIOD COMPARISON
- * Compare weeks, months, or years
- * Query: ?type=WoW|MoM|YoY
- */
-router.get(
-  '/campaigns/:id/compare-periods',
-  authMiddleware,
-  async (req, res) => {
-    try {
-      const { id: campaignId } = req.params;
-      const { type = 'WoW' } = req.query;
-
-      const TimeSeriesAnalyticsService = require('../services/TimeSeriesAnalyticsService');
-      const comparison = await TimeSeriesAnalyticsService.getPeriodComparison(
-        campaignId,
-        'shares',
-        type
-      );
-
-      res.status(200).json({
-        success: true,
-        data: comparison,
-      });
-    } catch (error) {
-      res.status(500).json({
-        success: false,
-        error: error.message,
-      });
-    }
-  }
-);
-
-/**
- * CHANNEL COHORT PERFORMANCE
- * How do different traffic sources perform?
- */
-router.get(
-  '/campaigns/:id/channel-cohorts',
-  authMiddleware,
-  async (req, res) => {
-    try {
-      const { id: campaignId } = req.params;
-
-      const CohortAnalysisService = require('../services/CohortAnalysisService');
-      const channelCohorts = await CohortAnalysisService.analyzeChannelCohorts(campaignId);
-
-      res.status(200).json({
-        success: true,
-        data: channelCohorts,
-      });
-    } catch (error) {
-      res.status(500).json({
-        success: false,
-        error: error.message,
-      });
-    }
-  }
-);
-
-/**
- * REWARD OPTIMIZATION
- * What reward amount maximizes shares?
- */
-router.get(
-  '/campaigns/:id/optimize-rewards',
-  authMiddleware,
-  async (req, res) => {
-    try {
-      const { id: campaignId } = req.params;
-
-      const PredictiveAnalyticsService = require('../services/PredictiveAnalyticsService');
-      const optimization = await PredictiveAnalyticsService.optimizeRewardStrategy(campaignId);
-
-      res.status(200).json({
-        success: true,
-        data: optimization,
-      });
-    } catch (error) {
-      res.status(500).json({
-        success: false,
-        error: error.message,
-      });
-    }
-  }
-);
 
 module.exports = router;

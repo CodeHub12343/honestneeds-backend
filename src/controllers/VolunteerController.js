@@ -1,8 +1,23 @@
 const VolunteerProfile = require('../models/VolunteerProfile');
-const VolunteerAssignment = require('../models/VolunteerAssignment');
 const User = require('../models/User');
 const VolunteerService = require('../services/VolunteerService');
 const { winstonLogger } = require('../utils/logger');
+
+const escapeRegex = (text) => String(text).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * What other people see. The website promises that only the contact method
+ * someone picked is shown, and nobody needs to know exactly where they live.
+ */
+function publicView(v) {
+  const { contact = {}, hope_responder: hr = {}, assignments, suspended_reason, suspended_until, deleted_at, ...rest } = v;
+  const way = contact.preferred_method || 'inApp';
+  return {
+    ...rest,
+    contact: { preferred_method: way, ...(way !== 'inApp' && { [way]: contact[way] || '' }) },
+    hope_responder: { enrolled: !!hr.enrolled, verified: !!hr.verified, status: hr.status, resolved_count: hr.resolved_count || 0 },
+  };
+}
 
 /**
  * Volunteer Controller
@@ -14,7 +29,7 @@ const { winstonLogger } = require('../utils/logger');
  * List all volunteers with optional filtering and sorting
  * Query params: type, minRating, sortBy(rating|hours|recent), skip, limit
  */
-exports.listVolunteers = async (req, res) => {
+exports.listVolunteers = async (req, res, next) => {
   try {
     const {
       type,
@@ -51,7 +66,7 @@ exports.listVolunteers = async (req, res) => {
           : open_to;
     }
     if (city) {
-      filter['location.city'] = { $regex: String(city).trim(), $options: 'i' };
+      filter['location.city'] = { $regex: escapeRegex(city), $options: 'i' };
     }
     if (skills) {
       const skillList = String(skills)
@@ -59,13 +74,19 @@ exports.listVolunteers = async (req, res) => {
         .map((s) => s.trim())
         .filter(Boolean);
       if (skillList.length) {
-        filter.skills = { $in: skillList.map((s) => new RegExp(`^${s}$`, 'i')) };
+        filter.skills = { $in: skillList.map((s) => new RegExp(`^${escapeRegex(s)}$`, 'i')) };
       }
     }
     if (search) {
-      const rx = { $regex: String(search).trim(), $options: 'i' };
-      filter.$or = [{ headline: rx }, { bio: rx }, { skills: rx }];
+      const rx = { $regex: escapeRegex(search).slice(0, 200), $options: 'i' };
+      const named = await User.find({ $or: [{ display_name: rx }, { username: rx }] }).select('_id').limit(200).lean();
+      filter.$or = [{ headline: rx }, { bio: rx }, { skills: rx }, { user_id: { $in: named.map((u) => u._id) } }];
     }
+
+    // People whose account was closed or suspended aren't listed.
+    filter.user_id = { $nin: await User.find({ $or: [{ blocked: true }, { deleted_at: { $ne: null } }] }).distinct('_id') };
+    const from = Math.max(0, parseInt(skip, 10) || 0);
+    const size = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
 
     // Build sort
     let sortOption = { rating: -1, review_count: -1 };
@@ -76,9 +97,9 @@ exports.listVolunteers = async (req, res) => {
     }
 
     const volunteers = await VolunteerProfile.find(filter)
-      .sort(sortOption)
-      .skip(parseInt(skip))
-      .limit(Math.min(parseInt(limit) || 20, 50))
+      .sort({ ...sortOption, _id: 1 })
+      .skip(from)
+      .limit(size)
       .populate('user_id', 'display_name username profile_picture avatar_url')
       .lean();
 
@@ -117,19 +138,11 @@ exports.listVolunteers = async (req, res) => {
       success: true,
       volunteers: volunteers_display,
       total,
-      skip: parseInt(skip),
-      limit: parseInt(limit),
+      skip: from,
+      limit: size,
     });
   } catch (error) {
-    winstonLogger.error('Error listing volunteers', {
-      error: error.message,
-      stack: error.stack,
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to list volunteers',
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -137,43 +150,26 @@ exports.listVolunteers = async (req, res) => {
  * GET /volunteers/:id
  * Get volunteer detail with full profile
  */
-exports.getVolunteerDetail = async (req, res) => {
+exports.getVolunteerDetail = async (req, res, next) => {
   try {
     const { id } = req.params;
 
     const volunteer = await VolunteerProfile.findById(id).lean();
-
-    if (!volunteer || volunteer.deleted_at) {
-      return res.status(404).json({
-        success: false,
-        message: 'Volunteer not found',
-        statusCode: 404,
-      });
+    const own = !!volunteer && !!req.user && String(volunteer.user_id) === String(req.user.id);
+    const user = volunteer && !volunteer.deleted_at && (await User.findById(volunteer.user_id).select('display_name username profile_picture blocked deleted_at').lean());
+    if (!user || (!own && (volunteer.status !== 'active' || user.blocked || user.deleted_at))) {
+      return res.status(404).json({ success: false, message: 'Volunteer not found', statusCode: 404 });
     }
-
-    // Get user info
-    // Inclusion projection — listing fields already excludes password_hash, so
-    // mixing in `-password_hash` would make Mongoose throw (mixed projection).
-    const user = await User.findById(volunteer.user_id).select('display_name profile_picture email location').lean();
 
     return res.status(200).json({
       success: true,
       volunteer: {
-        ...volunteer,
-        user: user,
+        ...(own ? volunteer : publicView(volunteer)),
+        user: { _id: user._id, display_name: user.display_name || user.username, profile_picture: user.profile_picture },
       },
     });
   } catch (error) {
-    winstonLogger.error('Error getting volunteer detail', {
-      error: error.message,
-      volunteerId: req.params.id,
-      stack: error.stack,
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to get volunteer details',
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -182,7 +178,7 @@ exports.getVolunteerDetail = async (req, res) => {
  * Register new volunteer profile
  * Body: { volunteering_type, bio, skills[], availablity: { days_per_week, hours_per_week } }
  */
-exports.registerVolunteer = async (req, res) => {
+exports.registerVolunteer = async (req, res, next) => {
   try {
     const userId = req.user.id;
     const {
@@ -216,7 +212,7 @@ exports.registerVolunteer = async (req, res) => {
     if (existing) {
       return res.status(409).json({
         success: false,
-        message: 'User already registered as volunteer',
+        message: 'You already have a volunteer profile',
         statusCode: 409,
       });
     }
@@ -244,7 +240,7 @@ exports.registerVolunteer = async (req, res) => {
       user_id: userId,
       volunteering_type,
       bio,
-      skills: skills.slice(0, 10), // Max 10 skills
+      skills: (Array.isArray(skills) ? skills : []).slice(0, 10), // Max 10 skills
       headline,
       location: {
         city: location.city || '',
@@ -257,7 +253,7 @@ exports.registerVolunteer = async (req, res) => {
       engagement: {
         open_to: engagement.open_to || 'volunteer_only',
         expected_rate: engagement.expected_rate ?? null,
-        rate_currency: engagement.rate_currency || 'NGN',
+        rate_currency: engagement.rate_currency || 'USD',
         rate_period: engagement.rate_period || 'hour',
       },
       work_preferences: {
@@ -285,6 +281,9 @@ exports.registerVolunteer = async (req, res) => {
     });
 
     await volunteerProfile.save();
+    await require('../services/VolunteerProgramService')
+      .creditPast(volunteerProfile)
+      .catch((error) => winstonLogger.error('Past volunteer hours not counted', { userId, error: error.message }));
 
     winstonLogger.info('Volunteer registered', {
       userId,
@@ -297,16 +296,7 @@ exports.registerVolunteer = async (req, res) => {
       message: 'Volunteer profile created successfully',
     });
   } catch (error) {
-    winstonLogger.error('Error registering volunteer', {
-      error: error.message,
-      userId: req.user.id,
-      stack: error.stack,
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to register as volunteer',
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -315,7 +305,7 @@ exports.registerVolunteer = async (req, res) => {
  * Update volunteer profile
  * Body: { bio, skills, availability, certifications }
  */
-exports.updateVolunteerProfile = async (req, res) => {
+exports.updateVolunteerProfile = async (req, res, next) => {
   try {
     const { id } = req.params;
     const userId = req.user.id;
@@ -357,7 +347,7 @@ exports.updateVolunteerProfile = async (req, res) => {
 
     // Update allowed fields
     if (bio !== undefined) volunteer.bio = bio;
-    if (skills !== undefined) volunteer.skills = skills.slice(0, 10);
+    if (skills !== undefined) volunteer.skills = (Array.isArray(skills) ? skills : []).slice(0, 10);
     if (volunteering_type !== undefined) volunteer.volunteering_type = volunteering_type;
     if (headline !== undefined) volunteer.headline = headline;
     if (experience_level !== undefined) volunteer.experience_level = experience_level;
@@ -380,7 +370,7 @@ exports.updateVolunteerProfile = async (req, res) => {
     }
     if (availability !== undefined) {
       volunteer.availability = {
-        ...volunteer.availability,
+        ...(volunteer.availability?.toObject?.() ?? volunteer.availability),
         ...availability,
       };
     }
@@ -401,260 +391,7 @@ exports.updateVolunteerProfile = async (req, res) => {
       message: 'Profile updated successfully',
     });
   } catch (error) {
-    winstonLogger.error('Error updating volunteer profile', {
-      error: error.message,
-      volunteerId: req.params.id,
-      userId: req.user.id,
-      stack: error.stack,
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to update profile',
-      statusCode: 500,
-    });
-  }
-};
-
-/**
- * POST /volunteers/requests
- * Request a volunteer assignment from a campaign
- * Body: { volunteer_id, campaign_id, role, expected_hours }
- */
-exports.requestAssignment = async (req, res) => {
-  try {
-    const { volunteer_id, campaign_id, role = 'general', expected_hours = 0 } = req.body;
-
-    // Validate required fields
-    if (!volunteer_id || !campaign_id) {
-      return res.status(400).json({
-        success: false,
-        message: 'Volunteer ID and Campaign ID are required',
-        statusCode: 400,
-      });
-    }
-
-    const volunteer = await VolunteerProfile.findById(volunteer_id);
-
-    if (!volunteer || volunteer.deleted_at) {
-      return res.status(404).json({
-        success: false,
-        message: 'Volunteer not found',
-        statusCode: 404,
-      });
-    }
-
-    if (!volunteer.isAvailable()) {
-      return res.status(409).json({
-        success: false,
-        message: 'Volunteer is not currently available',
-        statusCode: 409,
-      });
-    }
-
-    // Create assignment record
-    const assignment = {
-      campaign_id,
-      status: 'assigned',
-      hours_logged: expected_hours,
-      assigned_date: new Date(),
-    };
-
-    await volunteer.addAssignment(assignment);
-
-    winstonLogger.info('Assignment requested', {
-      volunteerId: volunteer_id,
-      campaignId: campaign_id,
-      role,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: 'Assignment request created',
-      assignment,
-    });
-  } catch (error) {
-    winstonLogger.error('Error requesting assignment', {
-      error: error.message,
-      volunteerId: req.body.volunteer_id,
-      stack: error.stack,
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to request assignment',
-      statusCode: 500,
-    });
-  }
-};
-
-/**
- * POST /volunteers/:id/accept
- * Accept a volunteer assignment
- * Body: { assignment_index }
- */
-exports.acceptAssignment = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const userId = req.user.id;
-    const { assignment_index = 0 } = req.body;
-
-    const volunteer = await VolunteerProfile.findById(id);
-
-    if (!volunteer || volunteer.deleted_at) {
-      return res.status(404).json({
-        success: false,
-        message: 'Volunteer not found',
-        statusCode: 404,
-      });
-    }
-
-    // Verify ownership
-    if (volunteer.user_id.toString() !== userId) {
-      return res.status(403).json({
-        success: false,
-        message: 'Not authorized to accept assignments for this volunteer',
-        statusCode: 403,
-      });
-    }
-
-    if (assignment_index < 0 || assignment_index >= volunteer.assignments.length) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid assignment index',
-        statusCode: 400,
-      });
-    }
-
-    const assignment = volunteer.assignments[assignment_index];
-
-    if (assignment.status !== 'assigned') {
-      return res.status(409).json({
-        success: false,
-        message: `Cannot accept assignment with status: ${assignment.status}`,
-        statusCode: 409,
-      });
-    }
-
-    assignment.status = 'accepted';
-    assignment.started_date = new Date();
-
-    await volunteer.save();
-
-    winstonLogger.info('Assignment accepted', {
-      volunteerId: id,
-      campaignId: assignment.campaign_id,
-    });
-
-    return res.status(200).json({
-      success: true,
-      message: 'Assignment accepted',
-      assignment,
-    });
-  } catch (error) {
-    winstonLogger.error('Error accepting assignment', {
-      error: error.message,
-      volunteerId: req.params.id,
-      stack: error.stack,
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to accept assignment',
-      statusCode: 500,
-    });
-  }
-};
-
-/**
- * POST /volunteers/:id/complete
- * Mark assignment as completed with hours logged
- * Body: { assignment_index, hours_completed, notes }
- */
-exports.completeTask = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const userId = req.user.id;
-    const { assignment_index = 0, hours_completed = 0, notes = '' } = req.body;
-
-    if (hours_completed <= 0 || hours_completed > 24) {
-      return res.status(400).json({
-        success: false,
-        message: 'Hours must be between 0 and 24',
-        statusCode: 400,
-      });
-    }
-
-    const volunteer = await VolunteerProfile.findById(id);
-
-    if (!volunteer || volunteer.deleted_at) {
-      return res.status(404).json({
-        success: false,
-        message: 'Volunteer not found',
-        statusCode: 404,
-      });
-    }
-
-    // Verify ownership
-    if (volunteer.user_id.toString() !== userId) {
-      return res.status(403).json({
-        success: false,
-        message: 'Not authorized to complete tasks for this volunteer',
-        statusCode: 403,
-      });
-    }
-
-    if (assignment_index < 0 || assignment_index >= volunteer.assignments.length) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid assignment index',
-        statusCode: 400,
-      });
-    }
-
-    const assignment = volunteer.assignments[assignment_index];
-
-    if (assignment.status !== 'accepted' && assignment.status !== 'in_progress') {
-      return res.status(409).json({
-        success: false,
-        message: `Cannot complete assignment with status: ${assignment.status}`,
-        statusCode: 409,
-      });
-    }
-
-    assignment.status = 'completed';
-    assignment.hours_logged = hours_completed;
-    assignment.completed_date = new Date();
-
-    // Update volunteer stats
-    volunteer.total_hours += hours_completed;
-    volunteer.total_assignments += 1;
-
-    await volunteer.save();
-
-    winstonLogger.info('Task completed', {
-      volunteerId: id,
-      hoursLogged: hours_completed,
-      campaignId: assignment.campaign_id,
-    });
-
-    return res.status(200).json({
-      success: true,
-      message: 'Task completed successfully',
-      assignment,
-      volunteer_stats: {
-        total_hours: volunteer.total_hours,
-        total_assignments: volunteer.total_assignments,
-      },
-    });
-  } catch (error) {
-    winstonLogger.error('Error completing task', {
-      error: error.message,
-      volunteerId: req.params.id,
-      stack: error.stack,
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to complete task',
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -663,7 +400,7 @@ exports.completeTask = async (req, res) => {
  * Get volunteer's hours in a time period
  * Query params: startDate, endDate
  */
-exports.getVolunteerHours = async (req, res) => {
+exports.getVolunteerHours = async (req, res, next) => {
   try {
     const { id } = req.params;
     const { startDate, endDate } = req.query;
@@ -711,16 +448,7 @@ exports.getVolunteerHours = async (req, res) => {
       },
     });
   } catch (error) {
-    winstonLogger.error('Error getting volunteer hours', {
-      error: error.message,
-      volunteerId: req.params.id,
-      stack: error.stack,
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to get volunteer hours',
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -728,7 +456,7 @@ exports.getVolunteerHours = async (req, res) => {
  * GET /volunteers/statistics
  * Get platform-wide volunteer statistics
  */
-exports.getVolunteerStatistics = async (req, res) => {
+exports.getVolunteerStatistics = async (req, res, next) => {
   try {
     const statistics = await VolunteerService.getVolunteerStatistics();
 
@@ -737,18 +465,7 @@ exports.getVolunteerStatistics = async (req, res) => {
       statistics,
     });
   } catch (error) {
-    winstonLogger.error('Error getting volunteer statistics', {
-      error: error.message,
-      stack: error.stack,
-    });
-    return res.status(500).json({
-      success: false,
-      error: {
-        code: 'STATISTICS_ERROR',
-        message: 'Failed to get volunteer statistics',
-      },
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -757,7 +474,7 @@ exports.getVolunteerStatistics = async (req, res) => {
  * Request volunteer assignment from campaign (creator initiates)
  * Body: { title, description, required_skills[], estimated_hours, start_date, deadline }
  */
-exports.createAssignmentRequest = async (req, res) => {
+exports.createAssignmentRequest = async (req, res, next) => {
   try {
     const { id: volunteerId } = req.params;
     const creatorId = req.user.id;
@@ -810,46 +527,7 @@ exports.createAssignmentRequest = async (req, res) => {
       message: 'Assignment request created successfully',
     });
   } catch (error) {
-    winstonLogger.error('Error creating assignment request', {
-      error: error.message,
-      volunteerId: req.params.id,
-      creatorId: req.user.id,
-    });
-
-    let statusCode = 500;
-    let errorCode = 'ASSIGNMENT_ERROR';
-    let message = 'Failed to create assignment request';
-
-    if (error.message.includes('Volunteer not found')) {
-      statusCode = 404;
-      errorCode = 'VOLUNTEER_NOT_FOUND';
-      message = 'Volunteer not found';
-    } else if (error.message.includes('not available')) {
-      statusCode = 409;
-      errorCode = 'VOLUNTEER_UNAVAILABLE';
-      message = error.message;
-    } else if (error.message.includes('Campaign not found')) {
-      statusCode = 404;
-      errorCode = 'CAMPAIGN_NOT_FOUND';
-      message = 'Campaign not found';
-    } else if (error.message.includes('your own campaigns')) {
-      statusCode = 403;
-      errorCode = 'NOT_CAMPAIGN_OWNER';
-      message = error.message;
-    } else if (error.message.includes('already exists')) {
-      statusCode = 409;
-      errorCode = 'DUPLICATE_ASSIGNMENT';
-      message = error.message;
-    }
-
-    return res.status(statusCode).json({
-      success: false,
-      error: {
-        code: errorCode,
-        message,
-      },
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -858,7 +536,7 @@ exports.createAssignmentRequest = async (req, res) => {
  * Accept volunteer assignment (volunteer accepts)
  * Body: { assignment_id }
  */
-exports.acceptAssignmentNew = async (req, res) => {
+exports.acceptAssignmentNew = async (req, res, next) => {
   try {
     const { id: volunteerId } = req.params;
     const { assignment_id: assignmentId } = req.body;
@@ -891,38 +569,7 @@ exports.acceptAssignmentNew = async (req, res) => {
       message: 'Assignment accepted successfully',
     });
   } catch (error) {
-    winstonLogger.error('Error accepting assignment', {
-      error: error.message,
-      volunteerId: req.params.id,
-      assignmentId: req.body.assignment_id,
-    });
-
-    let statusCode = 500;
-    let errorCode = 'ASSIGNMENT_ERROR';
-    let message = 'Failed to accept assignment';
-
-    if (error.message.includes('not found')) {
-      statusCode = 404;
-      errorCode = 'ASSIGNMENT_NOT_FOUND';
-      message = 'Assignment not found';
-    } else if (error.message.includes('Cannot accept')) {
-      statusCode = 409;
-      errorCode = 'INVALID_STATUS';
-      message = error.message;
-    } else if (error.message.includes('Unauthorized')) {
-      statusCode = 403;
-      errorCode = 'UNAUTHORIZED';
-      message = error.message;
-    }
-
-    return res.status(statusCode).json({
-      success: false,
-      error: {
-        code: errorCode,
-        message,
-      },
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -931,7 +578,7 @@ exports.acceptAssignmentNew = async (req, res) => {
  * Complete assignment with hours and notes
  * Body: { assignment_id, hours, notes }
  */
-exports.completeTaskNew = async (req, res) => {
+exports.completeTaskNew = async (req, res, next) => {
   try {
     const { id: volunteerId } = req.params;
     const { assignment_id: assignmentId, hours, notes } = req.body;
@@ -965,49 +612,10 @@ exports.completeTaskNew = async (req, res) => {
         actual_hours: assignment.actual_hours,
         completed_at: assignment.timestamps_detailed.completed_at,
       },
-      volunteer_stats: {
-        total_hours: volunteer.total_hours + hours,
-        total_assignments: volunteer.total_assignments + 1,
-      },
       message: 'Assignment completed successfully',
     });
   } catch (error) {
-    winstonLogger.error('Error completing assignment', {
-      error: error.message,
-      volunteerId: req.params.id,
-      assignmentId: req.body.assignment_id,
-    });
-
-    let statusCode = 500;
-    let errorCode = 'ASSIGNMENT_ERROR';
-    let message = 'Failed to complete assignment';
-
-    if (error.message.includes('not found')) {
-      statusCode = 404;
-      errorCode = 'ASSIGNMENT_NOT_FOUND';
-      message = 'Assignment not found';
-    } else if (error.message.includes('Cannot complete')) {
-      statusCode = 409;
-      errorCode = 'INVALID_STATUS';
-      message = error.message;
-    } else if (error.message.includes('negative')) {
-      statusCode = 400;
-      errorCode = 'VALIDATION_ERROR';
-      message = error.message;
-    } else if (error.message.includes('Unauthorized')) {
-      statusCode = 403;
-      errorCode = 'UNAUTHORIZED';
-      message = error.message;
-    }
-
-    return res.status(statusCode).json({
-      success: false,
-      error: {
-        code: errorCode,
-        message,
-      },
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -1016,7 +624,7 @@ exports.completeTaskNew = async (req, res) => {
  * Add review to completed assignment (creator reviews volunteer)
  * Body: { assignment_id, rating, comment }
  */
-exports.addAssignmentReview = async (req, res) => {
+exports.addAssignmentReview = async (req, res, next) => {
   try {
     const { id: volunteerId } = req.params;
     const { assignment_id: assignmentId, rating, comment } = req.body;
@@ -1040,38 +648,7 @@ exports.addAssignmentReview = async (req, res) => {
       message: 'Review added successfully',
     });
   } catch (error) {
-    winstonLogger.error('Error adding review', {
-      error: error.message,
-      volunteerId: req.params.id,
-      assignmentId: req.body.assignment_id,
-    });
-
-    let statusCode = 500;
-    let errorCode = 'REVIEW_ERROR';
-    let message = 'Failed to add review';
-
-    if (error.message.includes('not found')) {
-      statusCode = 404;
-      errorCode = 'ASSIGNMENT_NOT_FOUND';
-      message = 'Assignment not found';
-    } else if (error.message.includes('Can only review')) {
-      statusCode = 409;
-      errorCode = 'INVALID_STATUS';
-      message = error.message;
-    } else if (error.message.includes('Unauthorized')) {
-      statusCode = 403;
-      errorCode = 'UNAUTHORIZED';
-      message = error.message;
-    }
-
-    return res.status(statusCode).json({
-      success: false,
-      error: {
-        code: errorCode,
-        message,
-      },
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -1080,7 +657,7 @@ exports.addAssignmentReview = async (req, res) => {
  * Get volunteer hours summary for period
  * Query params: period (all|year|month|week)
  */
-exports.getVolunteerHoursNew = async (req, res) => {
+exports.getVolunteerHoursNew = async (req, res, next) => {
   try {
     const { id: volunteerId } = req.params;
     const { period = 'all' } = req.query;
@@ -1092,29 +669,7 @@ exports.getVolunteerHoursNew = async (req, res) => {
       ...hoursSummary,
     });
   } catch (error) {
-    winstonLogger.error('Error getting volunteer hours', {
-      error: error.message,
-      volunteerId: req.params.id,
-    });
-
-    let statusCode = 500;
-    let errorCode = 'HOURS_ERROR';
-    let message = 'Failed to get volunteer hours';
-
-    if (error.message.includes('not found')) {
-      statusCode = 404;
-      errorCode = 'VOLUNTEER_NOT_FOUND';
-      message = 'Volunteer not found';
-    }
-
-    return res.status(statusCode).json({
-      success: false,
-      error: {
-        code: errorCode,
-        message,
-      },
-      statusCode,
-    });
+    return next(error);
   }
 };
 
@@ -1123,7 +678,7 @@ exports.getVolunteerHoursNew = async (req, res) => {
  * List the current user's volunteer assignments (their invite inbox).
  * Query params: status (requested|accepted|in_progress|completed|cancelled|rejected)
  */
-exports.listMyAssignments = async (req, res) => {
+exports.listMyAssignments = async (req, res, next) => {
   try {
     const userId = req.user.id;
     const { status } = req.query;
@@ -1136,15 +691,7 @@ exports.listMyAssignments = async (req, res) => {
       assignments: result.assignments,
     });
   } catch (error) {
-    winstonLogger.error('Error listing volunteer assignments', {
-      error: error.message,
-      userId: req.user.id,
-    });
-    return res.status(500).json({
-      success: false,
-      error: { code: 'ASSIGNMENT_LIST_ERROR', message: 'Failed to list assignments' },
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -1153,7 +700,7 @@ exports.listMyAssignments = async (req, res) => {
  * List assignments the current user has sent as a campaign owner/employer.
  * Query params: status, campaign_id
  */
-exports.listSentAssignments = async (req, res) => {
+exports.listSentAssignments = async (req, res, next) => {
   try {
     const creatorId = req.user.id;
     const { status, campaign_id } = req.query;
@@ -1165,15 +712,7 @@ exports.listSentAssignments = async (req, res) => {
       assignments: result.assignments,
     });
   } catch (error) {
-    winstonLogger.error('Error listing sent assignments', {
-      error: error.message,
-      creatorId: req.user.id,
-    });
-    return res.status(500).json({
-      success: false,
-      error: { code: 'ASSIGNMENT_LIST_ERROR', message: 'Failed to list sent assignments' },
-      statusCode: 500,
-    });
+    return next(error);
   }
 };
 
@@ -1182,7 +721,7 @@ exports.listSentAssignments = async (req, res) => {
  * Volunteer declines an assignment invite (requested -> rejected)
  * Body: { assignment_id, reason }
  */
-exports.declineAssignmentNew = async (req, res) => {
+exports.declineAssignmentNew = async (req, res, next) => {
   try {
     const { id: volunteerId } = req.params;
     const { assignment_id: assignmentId, reason } = req.body;
@@ -1213,34 +752,6 @@ exports.declineAssignmentNew = async (req, res) => {
       message: 'Assignment declined',
     });
   } catch (error) {
-    winstonLogger.error('Error declining assignment', {
-      error: error.message,
-      volunteerId: req.params.id,
-      assignmentId: req.body.assignment_id,
-    });
-
-    let statusCode = 500;
-    let errorCode = 'ASSIGNMENT_ERROR';
-    let message = 'Failed to decline assignment';
-
-    if (error.message.includes('not found')) {
-      statusCode = 404;
-      errorCode = 'ASSIGNMENT_NOT_FOUND';
-      message = 'Assignment not found';
-    } else if (error.message.includes('Can only reject')) {
-      statusCode = 409;
-      errorCode = 'INVALID_STATUS';
-      message = error.message;
-    } else if (error.message.includes('Unauthorized')) {
-      statusCode = 403;
-      errorCode = 'UNAUTHORIZED';
-      message = error.message;
-    }
-
-    return res.status(statusCode).json({
-      success: false,
-      error: { code: errorCode, message },
-      statusCode,
-    });
+    return next(error);
   }
 };

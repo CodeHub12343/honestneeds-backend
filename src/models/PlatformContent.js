@@ -153,8 +153,6 @@ const platformContentSchema = new mongoose.Schema(
 // Indexes
 platformContentSchema.index({ is_published: 1, publish_date: -1 });
 platformContentSchema.index({ language: 1, is_published: 1 });
-platformContentSchema.index({ slug: 1 });
-platformContentSchema.index({ content_type: 1 });
 
 /**
  * Middleware: Auto-generate slug from title if not provided

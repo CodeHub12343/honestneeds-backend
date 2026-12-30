@@ -6,8 +6,14 @@
 const User = require('../models/User');
 const { logger } = require('../utils/logger');
 const { generateToken, generateRefreshToken } = require('../utils/jwt');
-const { hashPassword } = require('../utils/passwordUtils');
-const { validateRegistration, validateLogin, normalizeEmail } = require('../utils/validation');
+const { validateRegistration, validateLogin, validatePasswordStrength } = require('../utils/validation');
+const { verifyPassword } = require('../utils/passwordUtils');
+const { pauseCampaignsOf } = require('./accountClosure');
+
+// A real hash of a random password that nobody has
+const NOBODY = require('bcryptjs').hashSync(require('crypto').randomBytes(24).toString('hex'), 10);
+
+const fail = (message, statusCode, code) => Object.assign(new Error(message), { statusCode, code });
 
 /**
  * Register new user
@@ -34,10 +40,10 @@ const register = async (userData) => {
     const { email, password, displayName, firstName, lastName, username } = validation.data;
 
     // Check if user already exists
-    const existingUser = await User.findOne({
-      email,
-      deleted_at: null,
-    });
+    const existingUser = await User.findOne({ email }).select('deleted_at').lean();
+    if (existingUser?.deleted_at) {
+      throw fail('An account with this email was closed. Contact us and we can open it again', 409, 'ACCOUNT_CLOSED');
+    }
 
     if (existingUser) {
       logger.warn('Registration attempt with existing email', { email });
@@ -68,16 +74,19 @@ const register = async (userData) => {
       last_name: lastName || null,
       username: username || null,
       role: 'creator', // Default role - users can create campaigns by default
-      verified: true, // Temporarily disabled email verification - set to true for immediate access
+      // Lets them use the site straight away. The "email verified" badge is
+      // separate: it's earned by opening the link we email.
+      verified: true,
     });
-
-    // Email is auto-verified today (see `verified` above) → reflect in the
-    // trust badge so the profile completion meter is accurate from day one.
-    newUser.verification_badges.email_verified = true;
     newUser.recomputeProfileCompletion();
 
     // Save user (password will be hashed automatically)
     await newUser.save();
+
+    // They can carry on without waiting for the email, or for it to be set up.
+    require('./VerificationService')
+      .sendEmailLink(newUser._id, userData.siteUrl)
+      .catch((error) => logger.warn('Could not send the email check at sign-up', { userId: newUser._id, code: error.code }));
 
     logger.info('User registered successfully', {
       userId: newUser._id,
@@ -144,13 +153,12 @@ const login = async (credentials) => {
     const { email, password } = validation.data;
 
     // Find user by email
-    const user = await User.findOne({
-      email,
-      deleted_at: null,
-    });
+    const user = await User.findOne({ email });
 
     if (!user) {
-      logger.warn('Login attempt with non-existent email', { email });
+      // Take as long as a real check, so timing doesn't show who has an account
+      await verifyPassword(password, NOBODY).catch(() => {});
+      logger.warn('Login attempt with an unknown email');
 
       const error = new Error('Invalid email or password');
       error.statusCode = 401;
@@ -162,16 +170,17 @@ const login = async (credentials) => {
     const isPasswordValid = await user.comparePassword(password);
 
     if (!isPasswordValid) {
-      logger.warn('Login attempt with invalid password', {
-        userId: user._id,
-        email,
-      });
+      logger.warn('Login attempt with invalid password', { userId: user._id });
 
       const error = new Error('Invalid email or password');
       error.statusCode = 401;
       error.code = 'INVALID_CREDENTIALS';
       throw error;
     }
+
+    // Only said to someone who knows the password
+    if (user.deleted_at) throw fail('This account is closed. Contact us if you’d like it back', 403, 'ACCOUNT_CLOSED');
+    if (user.blocked) throw fail('This account has been suspended. Contact us if you think that’s a mistake', 403, 'ACCOUNT_BLOCKED');
 
     // Update last login
     await user.updateLastLogin();
@@ -254,61 +263,14 @@ const getUserById = async (userId) => {
 };
 
 /**
- * Update user profile
- * @param {string} userId - User ID
- * @param {object} updates - Fields to update
- * @returns {Promise<object>} Updated user object
- * @throws {Error} If update fails
+ * Update a profile, by the same rules as the profile page.
+ * @param {string} userId
+ * @param {object} updates
  */
-const updateProfile = async (userId, updates) => {
-  try {
-    // White-list allowed update fields
-    const allowedFields = [
-      'display_name',
-      'phone',
-      'avatar_url',
-      'bio',
-      'location',
-      'preferences',
-    ];
-
-    const filteredUpdates = {};
-    Object.keys(updates).forEach((key) => {
-      if (allowedFields.includes(key)) {
-        filteredUpdates[key] = updates[key];
-      }
-    });
-
-    const user = await User.findByIdAndUpdate(
-      userId,
-      filteredUpdates,
-      { new: true, runValidators: true }
-    );
-
-    if (!user) {
-      const error = new Error('User not found');
-      error.statusCode = 404;
-      error.code = 'USER_NOT_FOUND';
-      throw error;
-    }
-
-    logger.info('User profile updated', {
-      userId,
-      updatedFields: Object.keys(filteredUpdates),
-    });
-
-    return {
-      success: true,
-      user: user.toJSON(),
-    };
-  } catch (error) {
-    logger.error('Update profile failed:', {
-      userId,
-      message: error.message,
-    });
-
-    throw error;
-  }
+const updateProfile = async (userId, updates = {}) => {
+  const { display_name, bio, location } = updates;
+  const user = await require('./ProfileService').updateProfile(userId, { display_name, bio, location });
+  return { success: true, user };
 };
 
 /**
@@ -321,28 +283,22 @@ const updateProfile = async (userId, updates) => {
  */
 const changePassword = async (userId, currentPassword, newPassword) => {
   try {
-    // Find user
     const user = await User.findById(userId);
+    if (!user || user.deleted_at) throw fail('User not found', 404, 'USER_NOT_FOUND');
 
-    if (!user) {
-      const error = new Error('User not found');
-      error.statusCode = 404;
-      error.code = 'USER_NOT_FOUND';
-      throw error;
+    // 400, not 401: they are logged in, they just mistyped
+    if (!(await user.comparePassword(String(currentPassword)))) {
+      throw fail('That isn’t your current password', 400, 'INVALID_CURRENT_PASSWORD');
     }
+    const strength = validatePasswordStrength(newPassword);
+    if (!strength.isValid) throw fail(strength.errors[0], 400, 'WEAK_PASSWORD');
+    if (newPassword.length > 128) throw fail('Use 128 characters or fewer', 400, 'PASSWORD_TOO_LONG');
+    if (newPassword === currentPassword) throw fail('Choose a password you aren’t using now', 400, 'PASSWORD_SAME_AS_CURRENT');
 
-    // Verify current password
-    const isPasswordValid = await user.comparePassword(currentPassword);
-
-    if (!isPasswordValid) {
-      const error = new Error('Current password is incorrect');
-      error.statusCode = 401;
-      error.code = 'INVALID_CURRENT_PASSWORD';
-      throw error;
-    }
-
-    // Update password
+    // The save hook hashes it and ends every login, so this device gets a new one
     user.password_hash = newPassword;
+    user.password_reset_token = null;
+    user.password_reset_expires = null;
     await user.save();
 
     logger.info('User password changed', { userId });
@@ -350,6 +306,8 @@ const changePassword = async (userId, currentPassword, newPassword) => {
     return {
       success: true,
       message: 'Password changed successfully',
+      accessToken: generateToken(user._id.toString(), [user.role]),
+      refreshToken: generateRefreshToken(user._id.toString()),
     };
   } catch (error) {
     logger.error('Change password failed:', {
@@ -362,38 +320,26 @@ const changePassword = async (userId, currentPassword, newPassword) => {
 };
 
 /**
- * Soft delete user account
- * @param {string} userId - User ID
- * @returns {Promise<object>} Success message
- * @throws {Error} If deletion fails
+ * Close someone's own account. It can be opened again by staff.
+ * @param {string} userId
+ * @param {{password: string, reason?: string}} asked
  */
-const deleteAccount = async (userId) => {
-  try {
-    const user = await User.findById(userId);
-
-    if (!user) {
-      const error = new Error('User not found');
-      error.statusCode = 404;
-      error.code = 'USER_NOT_FOUND';
-      throw error;
-    }
-
-    await user.softDelete();
-
-    logger.info('User account deleted', { userId });
-
-    return {
-      success: true,
-      message: 'Account deleted successfully',
-    };
-  } catch (error) {
-    logger.error('Delete account failed:', {
-      userId,
-      message: error.message,
-    });
-
-    throw error;
+const deleteAccount = async (userId, { password, reason } = {}) => {
+  const user = await User.findById(userId);
+  if (!user || user.deleted_at) throw fail('User not found', 404, 'USER_NOT_FOUND');
+  if (!password) throw fail('Enter your password to close your account', 400, 'MISSING_PASSWORD');
+  if (!(await user.comparePassword(String(password)))) throw fail('That isn’t your password', 400, 'INVALID_PASSWORD');
+  if (user.role === 'admin') {
+    throw fail('Staff accounts can’t be closed here. Ask another admin to change your role first', 403, 'CANNOT_DELETE_ADMIN');
   }
+
+  user.deletion_reason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : 'Closed by the member';
+  user.deleted_by = user._id;
+  await user.softDelete();
+  const paused = await pauseCampaignsOf(userId);
+  logger.info('User account closed', { userId });
+
+  return { success: true, message: 'Your account is closed', campaigns_paused: paused };
 };
 
 /**
@@ -403,11 +349,8 @@ const deleteAccount = async (userId) => {
  */
 const checkEmailExists = async (email) => {
   try {
-    const normalizedEmail = email.toLowerCase().trim();
-    const user = await User.findOne({
-      email: normalizedEmail,
-      deleted_at: null,
-    });
+    // Closed accounts count: their email can't be used to sign up again
+    const user = await User.exists({ email: String(email).toLowerCase().trim() });
 
     return !!user;
   } catch (error) {

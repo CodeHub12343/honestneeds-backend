@@ -267,7 +267,7 @@ shareTrackingSchema.statics.getLeaderboard = function (limit = 10, campaignId = 
 
 shareTrackingSchema.statics.getTopByPlatform = function (platform, limit = 10, campaignId = null) {
   const matchStage = campaignId
-    ? { $match: { campaign_id: mongoose.Types.ObjectId(campaignId) } }
+    ? { $match: { campaign_id: new mongoose.Types.ObjectId(campaignId) } }
     : { $match: {} };
 
   return this.aggregate([

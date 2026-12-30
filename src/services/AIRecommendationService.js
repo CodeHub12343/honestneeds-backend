@@ -51,6 +51,11 @@ const RANK_SCHEMA = {
   required: ['matches'],
 };
 
+// Only what candidateSummary reads: whole campaigns are large and slow to fetch
+const CANDIDATE_FIELDS = 'campaign_id title need_type geographic_scope description goals total_donors tags';
+// How long a page may wait for the AI before it gets our own simple ranking
+const AI_WAIT_MS = 1500;
+
 class AIRecommendationService {
   /**
    * Read a cached recommendation set if present and unexpired.
@@ -123,10 +128,36 @@ candidates from the provided list, best first. Never invent ref_ids.`,
         .map((m) => ({ ref_type: refType, ref_id: m.ref_id, score: Math.max(0, Math.min(100, m.score)), reason: m.reason }));
       return { items, model };
     } catch (error) {
-      if (error instanceof AIUnavailableError) {
+      // When it's only busy, don't save our own ranking as if it were the AI's
+      if (error instanceof AIUnavailableError && !error.busy) {
         return { items: this.heuristicRank(subjectProfile, candidates, refType), model: null };
       }
       throw error;
+    }
+  }
+
+  /**
+   * Ranks the candidates without making anyone wait on the AI. If it's slow,
+   * they get our own ranking now and the AI's answer on their next visit.
+   */
+  static async rankSoon(scope, subjectId, job) {
+    const ranked = this.rankCandidates(job).then(async ({ items, model }) => {
+      await this.writeCache(scope, subjectId, items, model);
+      return items;
+    });
+    let timer;
+    const tooSlow = new Promise((done) => {
+      timer = setTimeout(done, AI_WAIT_MS, null);
+    });
+    const simple = () => this.heuristicRank(job.subjectProfile, job.candidates, job.refType);
+    try {
+      return (await Promise.race([ranked, tooSlow])) || simple();
+    } catch (error) {
+      winstonLogger.warn('AI ranking failed; using our own', { scope, error: error.message });
+      return simple();
+    } finally {
+      clearTimeout(timer);
+      ranked.catch(() => {}); // it may still fail after we've answered
     }
   }
 
@@ -181,9 +212,10 @@ candidates from the provided list, best first. Never invent ref_ids.`,
     const candidates = await Campaign.find({ status: 'active', is_deleted: false, creator_id: { $ne: userId } })
       .sort({ engagement_score: -1, view_count: -1 })
       .limit(40)
+      .select(CANDIDATE_FIELDS)
       .lean();
 
-    const { items, model } = await this.rankCandidates({
+    const items = await this.rankSoon(scope, String(userId), {
       feature: 'campaign_recommendations',
       subjectProfile: profile,
       candidates: candidates.map((c) => this.candidateSummary(c)),
@@ -191,7 +223,6 @@ candidates from the provided list, best first. Never invent ref_ids.`,
       instruction: 'Recommend campaigns this donor is most likely to care about and support.',
     });
 
-    await this.writeCache(scope, String(userId), items, model);
     return { items: items.slice(0, limit), cached: false };
   }
 
@@ -226,9 +257,10 @@ candidates from the provided list, best first. Never invent ref_ids.`,
     const candidates = await Campaign.find({ status: 'active', is_deleted: false })
       .sort({ created_at: -1 })
       .limit(40)
+      .select(CANDIDATE_FIELDS)
       .lean();
 
-    const { items, model } = await this.rankCandidates({
+    const items = await this.rankSoon(scope, String(userId), {
       feature: 'donor_cause_match',
       subjectProfile: profile,
       candidates: candidates.map((c) => this.candidateSummary(c)),
@@ -236,7 +268,6 @@ candidates from the provided list, best first. Never invent ref_ids.`,
       instruction: 'Match this donor to the causes (campaigns) that best fit their values and giving history.',
     });
 
-    await this.writeCache(scope, String(userId), items, model);
     return { items: items.slice(0, limit), cached: false };
   }
 
@@ -270,9 +301,10 @@ candidates from the provided list, best first. Never invent ref_ids.`,
     const candidates = await Campaign.find({ status: 'active', is_deleted: false })
       .sort({ created_at: -1 })
       .limit(40)
+      .select(CANDIDATE_FIELDS)
       .lean();
 
-    const { items, model } = await this.rankCandidates({
+    const items = await this.rankSoon(scope, String(userId), {
       feature: 'volunteer_project_match',
       subjectProfile: profile,
       candidates: candidates.map((c) => this.candidateSummary(c)),
@@ -280,7 +312,6 @@ candidates from the provided list, best first. Never invent ref_ids.`,
       instruction: 'Match this volunteer to campaigns/projects where their skills and availability would help most.',
     });
 
-    await this.writeCache(scope, String(userId), items, model);
     return { items: items.slice(0, limit), cached: false };
   }
 }

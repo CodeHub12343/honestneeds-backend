@@ -18,10 +18,12 @@ const campaignCommentRoutes = require('./campaignCommentRoutes');
 const campaignMilestoneRoutes = require('./campaignMilestoneRoutes');
 const uploadMiddleware = require('../middleware/uploadMiddleware');
 const { createUploadMiddleware } = require('../middleware/uploadMiddleware');
-const { authMiddleware } = require('../middleware/authMiddleware');
+const { authMiddleware, optionalAuthMiddleware } = require('../middleware/authMiddleware');
+const { ownerOnly } = require('../utils/campaignAccess');
 const CampaignUpgradeController = require('../controllers/campaignUpgradeController');
 const CampaignSupportBoostController = require('../controllers/CampaignSupportBoostController');
-const { upgradeLimiter, boostLimiter } = require('../middleware/rateLimiter');
+const { upgradeLimiter, boostLimiter, donationLimiter } = require('../middleware/rateLimiter');
+const { waysToPay: waysToPayLimiter } = require('../middleware/accountLimits');
 
 // CF-2: dedicated uploader for donor proof-of-payment images (own Cloudinary folder, 5MB cap)
 const donationProofUpload = createUploadMiddleware({
@@ -157,7 +159,7 @@ router.get(
   CampaignSupportBoostController.getMyBoostActivity
 );
 
-router.post('/', uploadMiddleware, authMiddleware, CampaignController.create);
+router.post('/', authMiddleware, uploadMiddleware, CampaignController.create);
 
 /**
  * GET /campaigns
@@ -171,7 +173,7 @@ router.post('/', uploadMiddleware, authMiddleware, CampaignController.create);
  * Response: 200 OK with { data, pagination }
  * Auth: Not required
  */
-router.get('/', CampaignController.list);
+router.get('/', (req, res, next) => (req.query.userId ? optionalAuthMiddleware(req, res, next) : next()), CampaignController.list);
 
 /**
  * GET /campaigns/need-types
@@ -248,6 +250,7 @@ router.get('/trending', CampaignController.getTrending);
 router.post(
   '/:campaignId/donations',
   authMiddleware,
+  donationLimiter,
   (req, res, next) => {
     // Validate request body
     const validation = validateCreateDonation(req.body);
@@ -255,7 +258,7 @@ router.post(
       return res.status(422).json({
         success: false,
         error: 'VALIDATION_ERROR',
-        message: 'Donation validation failed',
+        message: validation.errors[0]?.message || 'Check your gift and try again.',
         details: validation.errors
       });
     }
@@ -302,6 +305,7 @@ router.post(
  */
 router.get(
   '/:campaignId/donations/metrics',
+  ownerOnly,
   DonationController.getCampaignDonationMetrics
 );
 
@@ -338,7 +342,7 @@ router.get(
  */
 router.get(
   '/:campaignId/donations',
-  authMiddleware,
+  ownerOnly,
   (req, res, next) => {
     // Validate query parameters
     const validation = validateListDonationsQuery(req.query);
@@ -397,8 +401,8 @@ router.post(
  */
 router.post(
   '/:campaignId/donations/:transactionId/proof',
-  donationProofUpload,
   authMiddleware,
+  donationProofUpload,
   DonationController.uploadDonationProof
 );
 
@@ -827,7 +831,7 @@ router.get('/:id/stats', CampaignController.getStats);
  * Returns: Detailed analytics with donations, shares, trends, engagement
  * CRITICAL ENDPOINT: Must come BEFORE other /:id routes to avoid matching conflicts!
  */
-router.get('/:id/analytics', authMiddleware, CampaignController.getAnalytics);
+router.get('/:id/analytics', ownerOnly, CampaignController.getAnalytics);
 
 /**
  * GET /campaigns/:id/qr-analytics
@@ -837,7 +841,7 @@ router.get('/:id/analytics', authMiddleware, CampaignController.getAnalytics);
  * Auth: Required - User must be authenticated
  * Returns: QR scan statistics, location breakdown, weekly/monthly trends
  */
-router.get('/:id/qr-analytics', authMiddleware, CampaignController.getQRAnalytics);
+router.get('/:id/qr-analytics', ownerOnly, CampaignController.getQRAnalytics);
 
 /**
  * GET /campaigns/:id/qr
@@ -854,7 +858,7 @@ router.get('/:id/qr', CampaignController.generateQRCode);
  * Auth: Required - User must be authenticated
  * Returns: Store-level tracking data for QR code impressions
  */
-router.get('/:id/store-impressions', authMiddleware, CampaignController.getStoreImpressions);
+router.get('/:id/store-impressions', ownerOnly, CampaignController.getStoreImpressions);
 
 /**
  * GET /campaigns/:id/contributors
@@ -886,7 +890,7 @@ router.put('/:id/journey', authMiddleware, CampaignController.updateTransformati
  * G-7: Upload one journey image (multipart, field `image`). Creator only.
  * Upload middleware runs before auth (mirrors campaign-create / proof routes).
  */
-router.post('/:id/journey/image', journeyImageUpload, authMiddleware, CampaignController.uploadJourneyImage);
+router.post('/:id/journey/image', authMiddleware, journeyImageUpload, CampaignController.uploadJourneyImage);
 
 /**
  * GET /campaigns/:id/activists
@@ -926,11 +930,13 @@ router.get('/my-stats', authMiddleware, CampaignController.getUserStats || ((req
 /**
  * GET /campaigns/platform-stats
  * Public counters for the landing-page hero: live campaigns, distinct
- * supporters, total funds moved (completed donations only). Cached in-process
+ * supporters, total funds moved (donations the creator has confirmed only). Cached in-process
  * for 60s so the landing page is never slower than one DB round-trip.
  */
 const Campaign = require('../models/Campaign');
-const Donation = require('../models/Donation');
+// Donations are recorded as Transactions; nothing writes the old Donation model.
+const Transaction = require('../models/Transaction');
+const CONFIRMED_GIFTS = { transaction_type: 'donation', status: 'verified' };
 let _platformStatsCache = { at: 0, data: null };
 router.get('/platform-stats', async (req, res) => {
   try {
@@ -944,11 +950,11 @@ router.get('/platform-stats', async (req, res) => {
         deleted_at: { $in: [null, undefined] },
         status: { $in: ['active', 'completed', 'published'] },
       }),
-      Donation.aggregate([
-        { $match: { payment_status: 'completed' } },
-        { $group: { _id: null, total_cents: { $sum: '$amount' }, count: { $sum: 1 } } },
+      Transaction.aggregate([
+        { $match: CONFIRMED_GIFTS },
+        { $group: { _id: null, total_cents: { $sum: '$amount_cents' } } },
       ]),
-      Donation.distinct('donor_id', { payment_status: 'completed' }),
+      Transaction.distinct('supporter_id', CONFIRMED_GIFTS),
     ]);
 
     const totalCents = (donationAgg[0] && donationAgg[0].total_cents) || 0;
@@ -1077,7 +1083,7 @@ router.get('/:campaignId/payout-summary', authMiddleware, CampaignPayoutControll
  * Response: 200 OK confirmation
  * Auth: Required (creator only)
  */
-router.patch('/:campaignId/payouts/:withdrawalId/mark-paid', payoutProofUpload, authMiddleware, CampaignPayoutController.markPayoutAsPaid);
+router.patch('/:campaignId/payouts/:withdrawalId/mark-paid', authMiddleware, payoutProofUpload, CampaignPayoutController.markPayoutAsPaid);
 
 /**
  * GET /campaigns/creator/owed
@@ -1101,6 +1107,12 @@ router.get('/:campaignId/sharers/:sharerId/tracking', authMiddleware, CampaignPa
  */
 router.post('/:campaignId/payouts/:withdrawalId/dispute', authMiddleware, CampaignPayoutController.disputePayout);
 
+/** The owner no longer has a question, so the request goes back to waiting to be paid. */
+router.post('/:campaignId/payouts/:withdrawalId/dispute/withdraw', authMiddleware, CampaignPayoutController.withdrawDispute);
+
+// Bank numbers, emails and phone numbers: only for someone about to give
+router.get('/:id/ways-to-pay', authMiddleware, waysToPayLimiter, CampaignController.getWaysToPay);
+
 /**
  * GET /campaigns/:id
  * Get campaign detail (increment view count if non-owner)
@@ -1119,7 +1131,7 @@ router.get('/:id', CampaignController.getDetail);
  * Response: 200 OK with updated campaign
  * Auth: Required (must be owner)
  */
-router.put('/:id', authMiddleware, CampaignController.update);
+router.put('/:id', authMiddleware, uploadMiddleware, CampaignController.update);
 
 /**
  * DELETE /campaigns/:id
@@ -1166,7 +1178,7 @@ router.delete('/:id', authMiddleware, CampaignController.deleteCampaign);
  *   "pagination": { "page": 1, "limit":  10, "total": 3 }
  * }
  */
-router.get('/:id/volunteer-offers', authMiddleware, VolunteerOfferController.getCampaignOffers);
+router.get('/:id/volunteer-offers', ownerOnly, VolunteerOfferController.getCampaignOffers);
 
 /**
  * @route   GET /:id/volunteer-metrics
@@ -1191,7 +1203,7 @@ router.get('/:id/volunteer-offers', authMiddleware, VolunteerOfferController.get
  *   }
  * }
  */
-router.get('/:id/volunteer-metrics', authMiddleware, VolunteerOfferController.getVolunteerMetrics);
+router.get('/:id/volunteer-metrics', ownerOnly, VolunteerOfferController.getVolunteerMetrics);
 
 // ============================================================================
 // FEATURE 9: SHARE EARNINGS TRACKING ENDPOINTS

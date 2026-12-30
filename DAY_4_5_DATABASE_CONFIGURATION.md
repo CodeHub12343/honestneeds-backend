@@ -80,14 +80,14 @@ Day 4-5 establishes complete MongoDB database infrastructure with production-rea
 
 ### Connection String Provided
 ```
-mongodb+srv://adeniyiayomikun6_db_user:PASSWORD@honestneed.c8b8l3w.mongodb.net/
+mongodb+srv://USERNAME:PASSWORD@honestneed.c8b8l3w.mongodb.net/
 ```
 
 ### Update Your `.env` File
 
 **Development** (`.env.development`):
 ```bash
-MONGODB_URI=mongodb+srv://adeniyiayomikun6_db_user:PASSWORD@honestneed.c8b8l3w.mongodb.net/honestneed-dev
+MONGODB_URI=mongodb+srv://USERNAME:PASSWORD@honestneed.c8b8l3w.mongodb.net/honestneed-dev
 MONGODB_DB=honestneed-dev
 ```
 

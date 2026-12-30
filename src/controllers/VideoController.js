@@ -3,6 +3,7 @@
  * Routes mounted at /api/videos.
  */
 
+const mongoose = require('mongoose');
 const VideoService = require('../services/VideoService');
 const VideoRewardService = require('../services/VideoRewardService');
 const Video = require('../models/Video');
@@ -16,7 +17,7 @@ function fail(res, err, context) {
   }
   return res.status(statusCode).json({
     success: false,
-    error: { code: err?.code || 'VIDEO_ERROR', message: err?.message || 'Video action failed' },
+    error: { code: err?.code || 'VIDEO_ERROR', message: statusCode < 500 || err?.name === 'VideoError' ? err.message : 'Something went wrong. Please try again.' },
   });
 }
 
@@ -63,6 +64,7 @@ class VideoController {
         isVeteran,
         tag: req.query.tag || null,
         campaignId: req.query.campaign_id || null,
+        viewerId: req.user?.userId || null,
       });
       return res.status(200).json({ success: true, ...data });
     } catch (err) {
@@ -72,10 +74,54 @@ class VideoController {
 
   static async get(req, res) {
     try {
-      const doc = await VideoService.getPublic(req.params.id);
-      return res.status(200).json({ success: true, data: doc.toJSON() });
+      const data = await VideoService.getFor(req.params.id, req.user || null);
+      return res.status(200).json({ success: true, data });
     } catch (err) {
       return fail(res, err, 'get');
+    }
+  }
+
+  static async mine(req, res) {
+    try {
+      return res.status(200).json({ success: true, data: await VideoService.listMine(req.user.userId) });
+    } catch (err) {
+      return fail(res, err, 'mine');
+    }
+  }
+
+  static async remove(req, res) {
+    try {
+      await VideoService.remove({ id: req.params.id, actorId: req.user.userId, req });
+      return res.status(200).json({ success: true });
+    } catch (err) {
+      return fail(res, err, 'remove');
+    }
+  }
+
+  static async adminRemove(req, res) {
+    try {
+      const reason = String(req.body?.reason || '').trim().slice(0, 500) || null;
+      await VideoService.remove({ id: req.params.id, actorId: req.user.userId, isAdmin: true, reason, req });
+      return res.status(200).json({ success: true });
+    } catch (err) {
+      return fail(res, err, 'adminRemove');
+    }
+  }
+
+  /** Counting must never get in the way of watching, so this always answers 204. */
+  static count(field) {
+    return async (req, res) => {
+      await VideoService.count(req.params.id, field, req.user?.userId || null).catch(() => {});
+      return res.status(204).end();
+    };
+  }
+
+  /** Whether sharing a video earns credit right now, and how much. */
+  static async rewardOffer(req, res) {
+    try {
+      return res.status(200).json({ success: true, data: await VideoRewardService.offer() });
+    } catch (err) {
+      return fail(res, err, 'rewardOffer');
     }
   }
 
@@ -102,7 +148,7 @@ class VideoController {
           success: false,
           error: {
             code: 'IDEMPOTENCY_KEY_REQUIRED',
-            message: 'Idempotency-Key header is required (min 8 chars)',
+            message: 'Please refresh the page and try again.',
           },
         });
       }
@@ -111,18 +157,18 @@ class VideoController {
       if (!platform) {
         return res.status(400).json({
           success: false,
-          error: { code: 'PLATFORM_REQUIRED', message: 'platform is required' },
+          error: { code: 'PLATFORM_REQUIRED', message: 'Choose where you posted it.' },
         });
       }
 
       const [user, video] = await Promise.all([
         User.findById(req.user.userId),
-        Video.findById(req.params.id),
+        mongoose.isObjectIdOrHexString(req.params.id) ? Video.findById(req.params.id) : null,
       ]);
       if (!video) {
         return res.status(404).json({
           success: false,
-          error: { code: 'VIDEO_NOT_FOUND', message: 'Video not found' },
+          error: { code: 'VIDEO_NOT_FOUND', message: 'This video isn’t here any more.' },
         });
       }
 

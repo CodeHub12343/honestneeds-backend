@@ -184,7 +184,7 @@ async function executeMontlyDrawing() {
           firstName: winner.firstName || 'Friend',
           prizeAmount: (prizeAmount / 100).toFixed(2),
           period: monthStr,
-          claimUrl: `${process.env.FRONTEND_URL}/sweepstakes/my-winnings`,
+          claimUrl: `${process.env.FRONTEND_URL}/sweepstakes`,
           claimDeadline: new Date(drawing.claimDeadline).toLocaleDateString(),
           entryCount: winnerSubmission.entryCount,
           totalParticipants: submissions.length,
@@ -198,7 +198,7 @@ async function executeMontlyDrawing() {
         type: 'sweepstakes_winner',
         title: '🎉 Congratulations! You Won!',
         message: `You won $${(prizeAmount / 100).toFixed(2)} in our ${monthStr} sweepstakes drawing!`,
-        actionUrl: '/sweepstakes/my-winnings',
+        actionUrl: '/sweepstakes',
         priority: 'high'
       });
 

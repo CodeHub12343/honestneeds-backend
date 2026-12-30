@@ -13,6 +13,7 @@
 
 const AuditLog = require('../../models/AuditLog');
 const { logger } = require('../../utils/logger');
+const { dateRange } = require('../../utils/dateRange');
 
 class AuditService {
   /**
@@ -50,7 +51,7 @@ class AuditService {
         changes,
         metadata,
         status,
-        ip_address: req?.ip || req?.headers?.['x-forwarded-for'] || null,
+        ip_address: req?.ip || null,
         user_agent: req?.headers?.['user-agent'] || null,
         created_at: new Date(),
       });
@@ -76,16 +77,17 @@ class AuditService {
     const skip = (page - 1) * limit;
 
     const filter = {};
-    if (opts.adminId) filter.admin_id = opts.adminId;
-    if (opts.action) filter.action_type = opts.action;
-    if (opts.entityType) filter.entity_type = opts.entityType;
-    if (opts.entityId) filter.entity_id = opts.entityId;
-    if (opts.status) filter.status = opts.status;
-    if (opts.startDate || opts.endDate) {
-      filter.created_at = {};
-      if (opts.startDate) filter.created_at.$gte = new Date(opts.startDate);
-      if (opts.endDate) filter.created_at.$lte = new Date(opts.endDate);
+    if (/^[a-f\d]{24}$/i.test(opts.adminId || '')) filter.admin_id = opts.adminId;
+    // "blocked" finds user.blocked: staff type a word, not the exact name.
+    if (opts.action) {
+      const typed = String(opts.action).trim().slice(0, 60).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '.');
+      filter.$or = [{ action_type: { $regex: typed, $options: 'i' } }, { description: { $regex: typed, $options: 'i' } }];
     }
+    if (opts.entityType) filter.entity_type = opts.entityType;
+    if (/^[a-f\d]{24}$/i.test(opts.entityId || '')) filter.entity_id = opts.entityId;
+    if (opts.status) filter.status = opts.status;
+    const when = dateRange(opts.startDate, opts.endDate);
+    if (when) filter.created_at = when;
 
     const [logs, total] = await Promise.all([
       AuditLog.find(filter)
@@ -122,12 +124,8 @@ class AuditService {
    * Aggregate action counts over a date range (for the audit dashboard).
    */
   static async getStatistics(startDate, endDate) {
-    const match = {};
-    if (startDate || endDate) {
-      match.created_at = {};
-      if (startDate) match.created_at.$gte = new Date(startDate);
-      if (endDate) match.created_at.$lte = new Date(endDate);
-    }
+    const when = dateRange(startDate, endDate);
+    const match = when ? { created_at: when } : {};
     return AuditLog.aggregate([
       { $match: match },
       { $group: { _id: '$action_type', count: { $sum: 1 } } },

@@ -75,12 +75,12 @@ class HopeMeterService {
    */
   static async getCampaignHopeMeter(campaignId) {
     const campaign = await Campaign.findById(campaignId)
-      .select('funding_goals prayer_metrics prayer_config share_metrics donation_summary title raised_amount goal_amount')
+      .select('funding_goals prayer_metrics prayer_config share_count donation_summary title raised_amount goal_amount')
       .lean();
     if (!campaign) return null;
 
     const prayers = campaign.prayer_metrics?.total_prayers || 0;
-    const shares = campaign.share_metrics?.total_shares || 0;
+    const shares = campaign.share_count || 0;
 
     return {
       campaign_id: campaign._id,
@@ -146,7 +146,7 @@ class HopeMeterService {
 
     // Prioritize miracle-mode and recently active campaigns.
     const campaigns = await Campaign.find(query)
-      .select('title summary description image_url video location funding_goals miracle_mode prayer_metrics share_metrics creator_id need_type created_at')
+      .select('title summary description image_url video location funding_goals miracle_mode prayer_metrics share_count creator_id need_type created_at')
       .sort({ 'miracle_mode.active': -1, created_at: -1 })
       .limit(limit)
       .lean();
@@ -161,7 +161,7 @@ class HopeMeterService {
       need_type: c.need_type,
       miracle_mode: !!c.miracle_mode?.active,
       prayers: c.prayer_metrics?.total_prayers || 0,
-      shares: c.share_metrics?.total_shares || 0,
+      shares: c.share_count || 0,
     }));
   }
 

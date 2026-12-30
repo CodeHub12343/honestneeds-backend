@@ -16,6 +16,24 @@ const { SupportTicket, SupportMessage } = require('../models/SupportTicket');
 const AuditLogger = require('./AuditLogger');
 const winstonLogger = require('../utils/winstonLogger');
 
+const NotificationDispatcher = require('./NotificationDispatcher');
+const User = require('../models/User');
+
+/** More than this and new questions go into the conversations already open. */
+const MAX_OPEN = 5;
+const refuse = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
+
+/** One notice per conversation: the newest takes the place of an unread one. */
+const tellMember = (ticket, title, message) => {
+  const url = `/support/${ticket._id}`;
+  return NotificationDispatcher.notify({
+    userId: ticket.user_id,
+    type: 'admin_message',
+    data: { title, message, action_url: url },
+    overrides: { replaces: { action_url: url } },
+  });
+};
+
 const REOPEN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 // Rough PII heuristics — the UI shows the warning, the backend logs when a
@@ -53,7 +71,7 @@ class SupportService {
   static async getForUser({ userId, ticketId }) {
     const ticket = await SupportTicket.findOne({ _id: ticketId, user_id: userId });
     if (!ticket) {
-      const err = new Error('Ticket not found');
+      const err = new Error('We couldn’t find that conversation');
       err.statusCode = 404;
       err.code = 'TICKET_NOT_FOUND';
       throw err;
@@ -70,7 +88,7 @@ class SupportService {
       'display_name email'
     );
     if (!ticket) {
-      const err = new Error('Ticket not found');
+      const err = new Error('We couldn’t find that conversation');
       err.statusCode = 404;
       err.code = 'TICKET_NOT_FOUND';
       throw err;
@@ -98,43 +116,34 @@ class SupportService {
     return { items, total, page, limit };
   }
 
-  static async createTicket({ userId, subject, body, category = 'other', priority = 'normal', attachments }) {
+  static async createTicket({ userId, subject, body, category = 'other', attachments }) {
     if (!subject?.trim()) {
-      const err = new Error('subject required');
+      const err = new Error('Write what it’s about');
       err.statusCode = 400;
       err.code = 'INVALID_INPUT';
       throw err;
     }
     if (!body?.trim()) {
-      const err = new Error('body required');
+      const err = new Error('Write your message');
       err.statusCode = 400;
       err.code = 'INVALID_INPUT';
       throw err;
     }
 
-    const now = new Date();
-    let ticket;
-    try {
-      ticket = await SupportTicket.create({
-        user_id: userId,
-        subject: subject.trim(),
-        category,
-        priority,
-        attachments: normalizeAttachments(attachments),
-        status: 'open',
-        last_user_message_at: now,
-      });
-    } catch (err) {
-      if (err.code === 11000) {
-        const e = new Error(
-          'You already have an open ticket. Please reply there instead of opening a new one.'
-        );
-        e.statusCode = 409;
-        e.code = 'OPEN_TICKET_EXISTS';
-        throw e;
-      }
-      throw err;
+    if (!SupportTicket.CATEGORIES.includes(category)) category = 'other';
+    if ((await SupportTicket.countDocuments({ user_id: userId, status: { $in: ['open', 'pending'] } })) >= MAX_OPEN) {
+      throw refuse(409, 'TOO_MANY_OPEN', `You have ${MAX_OPEN} conversations open with us. Add to one of those, or wait until one is sorted`);
     }
+
+    const ticket = await SupportTicket.create({
+      user_id: userId,
+      subject: subject.trim().slice(0, 140),
+      category,
+      // How urgent it is, is for staff to say.
+      attachments: normalizeAttachments(attachments),
+      status: 'open',
+      last_user_message_at: new Date(),
+    });
 
     const piiWarn = containsPIIHeuristics(body);
     if (piiWarn) {
@@ -165,15 +174,18 @@ class SupportService {
       err.code = 'INVALID_INPUT';
       throw err;
     }
+    const words = String(body || '').trim();
+    if (!words) throw refuse(400, 'INVALID_INPUT', 'Write a message');
+    if (words.length > 10_000) throw refuse(400, 'INVALID_INPUT', 'Keep it under 10,000 letters');
     const ticket = await SupportTicket.findById(ticketId);
     if (!ticket) {
-      const err = new Error('Ticket not found');
+      const err = new Error('We couldn’t find that conversation');
       err.statusCode = 404;
       err.code = 'TICKET_NOT_FOUND';
       throw err;
     }
     if (authorRole === 'user' && String(ticket.user_id) !== String(authorId)) {
-      const err = new Error('Not your ticket');
+      const err = new Error('We couldn’t find that conversation');
       err.statusCode = 403;
       err.code = 'NOT_OWNER';
       throw err;
@@ -184,7 +196,7 @@ class SupportService {
       const openedWindow =
         ticket.resolved_at && Date.now() - new Date(ticket.resolved_at).getTime() < REOPEN_WINDOW_MS;
       if (!openedWindow) {
-        const err = new Error('Resolved ticket is past the 7-day re-open window — start a new one');
+        const err = new Error('This was sorted more than a week ago. Start a new conversation');
         err.statusCode = 400;
         err.code = 'TICKET_LOCKED';
         throw err;
@@ -193,7 +205,7 @@ class SupportService {
       ticket.resolved_at = null;
     }
     if (ticket.status === 'closed') {
-      const err = new Error('Ticket is closed');
+      const err = new Error('This conversation is closed. Start a new one');
       err.statusCode = 400;
       err.code = 'TICKET_CLOSED';
       throw err;
@@ -212,7 +224,7 @@ class SupportService {
       ticket_id: ticket._id,
       author_id: authorId,
       author_role: authorRole,
-      body: String(body || '').trim(),
+      body: words,
       attachments: normalizeAttachments(attachments),
       internal: authorRole === 'staff' ? !!internal : false,
       ai_drafted: !!ai_drafted,
@@ -221,6 +233,7 @@ class SupportService {
     if (!message.internal) {
       if (authorRole === 'staff') {
         ticket.status = 'pending';
+        ticket.resolved_at = null;
         if (!ticket.first_response_at) ticket.first_response_at = now;
         ticket.last_staff_message_at = now;
         if (!ticket.assigned_to) ticket.assigned_to = authorId;
@@ -229,19 +242,24 @@ class SupportService {
         ticket.last_user_message_at = now;
       }
       await ticket.save();
+      if (authorRole === 'staff') {
+        await tellMember(ticket, 'We replied to your message', `“${ticket.subject}”: ${words.length > 160 ? `${words.slice(0, 159)}…` : words}`);
+      }
     }
 
     return { ticket, message, pii_warn: piiWarn };
   }
 
   static async assign({ ticketId, staffId, actorId }) {
+    const colleague = /^[a-f\d]{24}$/i.test(String(staffId)) && (await User.exists({ _id: staffId, role: 'admin', blocked: { $ne: true }, deleted_at: null }));
+    if (!colleague) throw refuse(400, 'NOT_STAFF', 'Choose someone on your staff');
     const ticket = await SupportTicket.findByIdAndUpdate(
       ticketId,
       { $set: { assigned_to: staffId } },
       { new: true }
     );
     if (!ticket) {
-      const err = new Error('Ticket not found');
+      const err = new Error('We couldn’t find that conversation');
       err.statusCode = 404;
       err.code = 'TICKET_NOT_FOUND';
       throw err;
@@ -259,15 +277,16 @@ class SupportService {
   static async resolve({ ticketId, actorId }) {
     const ticket = await SupportTicket.findById(ticketId);
     if (!ticket) {
-      const err = new Error('Ticket not found');
+      const err = new Error('We couldn’t find that conversation');
       err.statusCode = 404;
       err.code = 'TICKET_NOT_FOUND';
       throw err;
     }
-    if (ticket.status === 'closed') return ticket;
+    if (['closed', 'resolved'].includes(ticket.status)) return ticket;
     ticket.status = 'resolved';
     ticket.resolved_at = new Date();
     await ticket.save();
+    await tellMember(ticket, 'We marked your question as sorted', `“${ticket.subject}”. If it isn’t, reply within a week and we’ll pick it up again.`);
     await AuditLogger.record({
       actor: { userId: actorId },
       action: 'support.ticket.resolved',
@@ -280,7 +299,7 @@ class SupportService {
   static async close({ ticketId, actorId }) {
     const ticket = await SupportTicket.findById(ticketId);
     if (!ticket) {
-      const err = new Error('Ticket not found');
+      const err = new Error('We couldn’t find that conversation');
       err.statusCode = 404;
       err.code = 'TICKET_NOT_FOUND';
       throw err;
@@ -290,6 +309,7 @@ class SupportService {
     ticket.closed_at = new Date();
     ticket.closed_by = actorId;
     await ticket.save();
+    await tellMember(ticket, 'Your conversation with us is closed', `“${ticket.subject}”. Start a new one if you still need help.`);
     await AuditLogger.record({
       actor: { userId: actorId },
       action: 'support.ticket.closed',

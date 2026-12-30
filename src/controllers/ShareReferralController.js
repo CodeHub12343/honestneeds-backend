@@ -13,6 +13,7 @@
  * 8. GET /share/leaderboard - Get Share Leaderboard
  */
 
+const { addressOf } = require('../utils/visitor');
 const mongoose = require('mongoose');
 const winstonLogger = require('../utils/winstonLogger');
 const ShareTracking = require('../models/ShareTracking');
@@ -182,7 +183,7 @@ module.exports = {
         supporter_id: userId,
         channel: platform,
         referral_code: shareTracking.referral_code,
-        ip_address: req.headers['x-forwarded-for'] || req.connection.remoteAddress,
+        ip_address: addressOf(req),
         user_agent: req.headers['user-agent'],
         status: 'completed',
       });

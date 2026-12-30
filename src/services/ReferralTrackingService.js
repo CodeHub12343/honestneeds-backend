@@ -205,7 +205,7 @@ class ReferralTrackingService {
 
       // Get all referral records for campaign
       const referrals = await ReferralTracking.find({ campaign_id: campaignId })
-        .populate('referrer_id', 'name email')
+        .populate('referrer_id', 'display_name')
         .populate('share_id', 'channel created_at')
         .sort(sortBy)
         .limit(parseInt(limit));
@@ -233,8 +233,8 @@ class ReferralTrackingService {
           averageConversionRate: averageConversionRate.toFixed(2),
           overallConversionRate: totalVisits > 0 ? ((totalConversions / totalVisits) * 100).toFixed(2) : 0,
           topPerformers: topPerformers.map(r => ({
-            referrerId: r.referrer_id._id,
-            referrerName: r.referrer_id.name,
+            referrerId: r.referrer_id?._id,
+            referrerName: r.referrer_id?.display_name,
             channel: r.share_id?.channel,
             visits: r.total_visits,
             conversions: r.total_conversions,
@@ -243,8 +243,8 @@ class ReferralTrackingService {
           })),
           allReferrals: referrals.map(r => ({
             trackingId: r.tracking_id,
-            referrerId: r.referrer_id._id,
-            referrerName: r.referrer_id.name,
+            referrerId: r.referrer_id?._id,
+            referrerName: r.referrer_id?.display_name,
             channel: r.share_id?.channel,
             visits: r.total_visits,
             conversions: r.total_conversions,
@@ -271,8 +271,8 @@ class ReferralTrackingService {
   static async getShareReferralDetails(shareId) {
     try {
       const referrals = await ReferralTracking.find({ share_id: shareId })
-        .populate('referrer_id', 'name email')
-        .populate('conversions.converted_by_id', 'name email');
+        .populate('referrer_id', 'display_name')
+        .populate('conversions.converted_by_id', 'display_name');
 
       if (referrals.length === 0) {
         return {
@@ -302,9 +302,8 @@ class ReferralTrackingService {
           referrals: referrals.map(r => ({
             trackingId: r.tracking_id,
             referrer: {
-              id: r.referrer_id._id,
-              name: r.referrer_id.name,
-              email: r.referrer_id.email,
+              id: r.referrer_id?._id,
+              name: r.referrer_id?.display_name,
             },
             visits: r.total_visits,
             conversions: r.total_conversions,

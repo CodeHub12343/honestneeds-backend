@@ -202,6 +202,7 @@ const campaignSchema = new mongoose.Schema(
         email: String,             // PayPal, general contact email
         cashtag: String,           // CashApp ($cashtag)
         wallet_address: String,    // Crypto wallet address
+        crypto_type: String,       // Which coin the wallet takes
         account_number: String,    // Bank transfer
         routing_number: String,    // Bank transfer
         account_holder: String,    // Bank transfer account holder name
@@ -250,6 +251,12 @@ const campaignSchema = new mongoose.Schema(
       reviewed_at: { type: Date, default: null },
       review_notes: { type: String, default: null },
       rejection_reason: { type: String, default: null },
+      // What it was when staff took it down, and when, so it can be put back as it was
+      status_before: { type: String, default: null },
+      down_since: { type: Date, default: null },
+      // Paused by staff: only staff can start it again
+      paused_by_staff: { type: Boolean, default: false },
+      pause_reason: { type: String, default: null },
       // Reason the campaign entered the queue / was flagged.
       flag_reason: { type: String, default: null },
       flagged_at: { type: Date, default: null },
@@ -264,6 +271,16 @@ const campaignSchema = new mongoose.Schema(
       type: Date,
     },
     end_date: {
+      type: Date,
+    },
+    // How long it runs once it's published
+    duration_days: {
+      type: Number,
+      min: 7,
+      max: 365,
+    },
+    // The clock stops while a campaign is paused
+    paused_at: {
       type: Date,
     },
     published_at: {
@@ -535,6 +552,11 @@ const campaignSchema = new mongoose.Schema(
         default: 0,
         min: 0,
       },
+      // Sharing stopped by itself because the budget ran out, not by choice.
+      paused_by_budget: {
+        type: Boolean,
+        default: false,
+      },
       is_paid_sharing_active: {
         type: Boolean,
         default: false,
@@ -634,6 +656,7 @@ const campaignSchema = new mongoose.Schema(
         default: 0,
         min: 0,
       },
+      public_prayers_count: { type: Number, default: 0, min: 0 },
       unique_supporters_prayed: [
         {
           type: mongoose.Schema.Types.ObjectId,
@@ -847,7 +870,6 @@ const campaignSchema = new mongoose.Schema(
     is_deleted: {
       type: Boolean,
       default: false,
-      index: true,
     },
 
     deleted_at: {
@@ -909,7 +931,7 @@ campaignSchema.statics.findByCampaignId = function (campaign_id) {
 // CastError that findById throws when a non-ObjectId string is passed.
 campaignSchema.statics.findByIdOrCampaignId = function (identifier) {
   if (identifier && mongoose.Types.ObjectId.isValid(identifier)) {
-    return this.findById(identifier);
+    return this.findOne({ _id: identifier, is_deleted: { $ne: true } });
   }
   return this.findByCampaignId(identifier);
 };

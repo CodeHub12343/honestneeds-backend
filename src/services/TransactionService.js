@@ -9,10 +9,26 @@ const mongoose = require('mongoose');
 const Transaction = require('../models/Transaction');
 const Campaign = require('../models/Campaign');
 const User = require('../models/User');
+const { PERMISSIONS, resolvePermissions, hasPermission } = require('../config/adminRoles');
+const crypto = require('crypto');
 const ShareRewardService = require('./ShareRewardService');
 const SweepstakesService = require('./SweepstakesService');
+const NotificationDispatcher = require('./NotificationDispatcher');
 const feeEngine = require('../utils/feeEngine');
 const winstonLogger = require('../utils/winstonLogger');
+
+/**
+ * Runs `work` inside a database transaction. When two people act on the same
+ * campaign at once, one of them is retried with fresh figures instead of failing.
+ */
+async function inTransaction(work) {
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(() => work(session));
+  } finally {
+    await session.endSession();
+  }
+}
 
 class TransactionService extends EventEmitter {
   constructor() {
@@ -40,167 +56,69 @@ class TransactionService extends EventEmitter {
     paymentMethod,
     options = {}
   ) {
-    // ✅ NEW: Start MongoDB session for ACID transaction support with rollback
-    const session = await mongoose.startSession();
-    session.startTransaction();
+    const key = options.idempotency_key;
+    const alreadySent = async () => {
+      const gift = key && (await Transaction.findOne({ idempotency_key: key, supporter_id: supporterId }));
+      return gift && { success: true, cached: true, data: this._giftReceipt(gift) };
+    };
 
     try {
-      // ===== IDEMPOTENCY CHECK =====
-      // Prevent duplicate donations if request is retried (check before session to save resources)
-      if (options.idempotency_key) {
-        const existingTransaction = await Transaction.findOne({
-          idempotency_key: options.idempotency_key
-        });
+      const earlier = await alreadySent();
+      if (earlier) return earlier;
 
-        if (existingTransaction) {
-          // Session not needed for read-only cached result - end session early
-          await session.abortTransaction();
-          session.endSession();
-
-          winstonLogger.info('✅ TransactionService.recordDonation: Idempotent request - returning cached result', {
-            idempotency_key: options.idempotency_key,
-            transaction_id: existingTransaction.transaction_id,
-            existing_amount_cents: existingTransaction.amount_cents,
-            cached: true,
-          });
-
-          // Return cached result (simulating response structure)
-          return {
-            success: true,
-            cached: true,
-            data: {
-              transaction_id: existingTransaction.transaction_id,
-              _id: existingTransaction._id,
-              status: existingTransaction.status,
-              amount_cents: existingTransaction.amount_cents,
-              platform_fee_cents: existingTransaction.platform_fee_cents,
-              net_amount_cents: existingTransaction.net_amount_cents,
-              sweepstakes_entries_awarded: existingTransaction.sweepstakes_entries_awarded || 0,
-            },
-            message: 'Donation already recorded. Returning cached result.',
-          };
-        }
-      }
-
-      // ===== VALIDATION =====
-      
-      // Validate amount
-      if (amountDollars < 1 || amountDollars > 10000) {
-        throw new Error(`DONATION_AMOUNT_INVALID: Amount must be between $1 and $10,000. Got: $${amountDollars}`);
-      }
-
-      // Campaign validation  
-      const campaign = await Campaign.findById(campaignId).session(session);
-      if (!campaign) {
-        throw new Error('CAMPAIGN_NOT_FOUND: Campaign does not exist');
-      }
-      if (campaign.status !== 'active') {
-        throw new Error(`CAMPAIGN_NOT_ACTIVE: Campaign is ${campaign.status}, cannot accept donations`);
-      }
-      // CF-5: enforce end_date at the donation chokepoint. The daily expiry
-      // worker flips status to 'completed', but between expiry and the next run
-      // a campaign would otherwise still accept donations — block them here.
-      if (campaign.end_date && new Date(campaign.end_date).getTime() <= Date.now()) {
-        throw new Error('CAMPAIGN_EXPIRED: Campaign has ended and can no longer accept donations');
-      }
-      // CF-6: never accept money for a campaign that trust & safety rejected.
-      if (campaign.moderation && campaign.moderation.review_status === 'rejected') {
-        throw new Error('CAMPAIGN_NOT_AVAILABLE: Campaign is not available for donations');
-      }
-
-      // Supporter validation
-      const supporter = await User.findById(supporterId).session(session);
-      if (!supporter) {
-        throw new Error(`SUPPORTER_NOT_FOUND: Supporter "${supporterId}" does not exist`);
-      }
-
-      // Prevent self-donation
-      if (campaign.creator_id.toString() === supporterId.toString()) {
-        throw new Error('SELF_DONATION_NOT_ALLOWED: Cannot donate to your own campaign');
-      }
-
-      // Validate payment method
-      const acceptedMethods = campaign.payment_methods?.map(pm => pm.type) || [];
-      if (!acceptedMethods.includes(paymentMethod)) {
-        throw new Error(`PAYMENT_METHOD_NOT_ACCEPTED: Campaign does not accept ${paymentMethod}`);
-      }
-
-      // ===== CALCULATIONS =====
-
-      // Convert dollars to cents and calculate fees via the canonical engine.
+      if (!(amountDollars >= 1 && amountDollars <= 10000)) throw new Error(`DONATION_AMOUNT_INVALID: ${amountDollars}`);
       const amountCents = Math.round(amountDollars * 100);
-      const { feeCents: platformFeeCents, netCents: netAmountCents } =
-        feeEngine.calculateDonationFee(amountCents);
+      const { feeCents, netCents } = feeEngine.calculateDonationFee(amountCents);
 
-      // ===== DATABASE WRITE (ATOMIC TRANSACTION) =====
+      let campaign;
+      let supporter;
+      let transaction;
+      // People often give to the same campaign in the same moment, so this
+      // retries with fresh figures when two gifts touch it at once.
+      await inTransaction(async (session) => {
+        campaign = await Campaign.findById(campaignId).session(session);
+        if (!campaign) throw new Error('CAMPAIGN_NOT_FOUND: Campaign does not exist');
+        if (campaign.status !== 'active') throw new Error(`CAMPAIGN_NOT_ACTIVE: Campaign is ${campaign.status}`);
+        // The job that closes ended campaigns runs hourly, so check the date here too.
+        if (campaign.end_date && new Date(campaign.end_date).getTime() <= Date.now())
+          throw new Error('CAMPAIGN_EXPIRED: Campaign has ended');
+        if (campaign.moderation?.review_status === 'rejected')
+          throw new Error('CAMPAIGN_NOT_AVAILABLE: Campaign was turned down by staff');
 
-      // Generate idempotency key if not provided
-      const idempotencyKey = options.idempotency_key || `${supporterId}-${campaignId}-${Date.now()}`;
+        supporter = await User.findById(supporterId).session(session);
+        if (!supporter) throw new Error('SUPPORTER_NOT_FOUND: Supporter does not exist');
+        if (String(campaign.creator_id) === String(supporterId))
+          throw new Error('SELF_DONATION_NOT_ALLOWED: Cannot donate to your own campaign');
+        if (!campaign.payment_methods?.some((method) => method.type === paymentMethod))
+          throw new Error(`PAYMENT_METHOD_NOT_ACCEPTED: Campaign does not accept ${paymentMethod}`);
 
-      const transactionData = {
-        campaign_id: campaignId,
-        supporter_id: supporterId,
-        creator_id: campaign.creator_id,
-        transaction_type: 'donation',
-        amount_cents: amountCents,
-        platform_fee_cents: platformFeeCents,
-        net_amount_cents: netAmountCents,
-        payment_method: paymentMethod,
-        // F-1: Manual donations are NOT auto-verified. The platform never sees
-        // the money (it moves donor → creator off-platform), so a donation only
-        // becomes `verified` once the creator/admin confirms receipt. Until then
-        // it must not count toward goal progress or public meters.
-        status: 'pending',
-        proof_url: options.proofUrl,
-        // Persist the referral code so share-to-Earn conversion can be processed
-        // at verification time (never for an unconfirmed donation).
-        referral_code: options.referralCode || null,
-        ip_address: options.ipAddress,
-        user_agent: options.userAgent,
-        idempotency_key: idempotencyKey,
-      };
-
-      // ✅ Create transaction within MongoDB session
-      const transaction = new Transaction(transactionData);
-      await transaction.save({ session });
-
-      // ===== PENDING-PIPELINE ACCOUNTING (NOT counted publicly) =====
-      // Only track the "awaiting confirmation" pipeline. Verified totals,
-      // unique supporters, donations_by_method, and goal current_amount are all
-      // applied later in verifyTransaction() once receipt is confirmed.
-      const pendingUpdate = await Campaign.findByIdAndUpdate(
-        campaignId,
-        {
-          $inc: {
-            'metrics.pending_donations': 1,
-            'metrics.pending_donation_amount': amountCents,
-          },
-        },
-        { new: true, session }
-      );
-
-      if (!pendingUpdate) {
-        // Rollback happens automatically
-        throw new Error('CAMPAIGN_UPDATE_FAILED: Failed to update campaign pending metrics');
-      }
-
-      winstonLogger.info('📊 Campaign pending-donation recorded (awaiting confirmation)', {
-        campaignId,
-        transactionId: transaction.transaction_id,
-        amount_dollars: amountCents / 100,
-        pending_donations: pendingUpdate.metrics.pending_donations,
-        pending_donation_amount: (pendingUpdate.metrics.pending_donation_amount || 0) / 100,
+        transaction = new Transaction({
+          campaign_id: campaignId,
+          supporter_id: supporterId,
+          creator_id: campaign.creator_id,
+          transaction_type: 'donation',
+          amount_cents: amountCents,
+          platform_fee_cents: feeCents,
+          net_amount_cents: netCents,
+          payment_method: paymentMethod,
+          // The money moves outside the site, so a gift counts only once the
+          // campaign's owner confirms it arrived. Referral rewards wait too.
+          status: 'pending',
+          proof_url: options.proofUrl,
+          payment_sent_at: options.sent ? new Date() : undefined,
+          referral_code: options.referralCode || null,
+          ip_address: options.ipAddress,
+          user_agent: options.userAgent,
+          idempotency_key: key || `${supporterId}-${campaignId}-${crypto.randomUUID()}`,
+        });
+        await transaction.save({ session });
+        await Campaign.updateOne(
+          { _id: campaignId },
+          { $inc: { 'metrics.pending_donations': 1, 'metrics.pending_donation_amount': amountCents } },
+          { session }
+        );
       });
 
-      // ===== COMMIT TRANSACTION =====
-      await session.commitTransaction();
-      session.endSession();
-
-      // ===== EVENTS (after successful commit) =====
-      // Notify the creator that a donation is awaiting their confirmation.
-      // No share reward, milestone, or public broadcast is emitted here — those
-      // only happen on verification, so unverified/fake intents cannot trigger
-      // rewards, celebrations, or social-proof activity.
       try {
         this.emit('donation:pending', {
           transaction_id: transaction.transaction_id,
@@ -208,69 +126,39 @@ class TransactionService extends EventEmitter {
           creator_id: campaign.creator_id,
           supporter_id: supporterId,
           amount_dollars: amountDollars,
-          platform_fee_dollars: platformFeeCents / 100,
-          net_amount_dollars: netAmountCents / 100,
+          platform_fee_dollars: feeCents / 100,
+          net_amount_dollars: netCents / 100,
           campaign_name: campaign.title,
-          supporter_name: supporter.full_name || supporter.email,
+          supporter_name: supporter.display_name,
           has_referral: !!transaction.referral_code,
         });
       } catch (eventError) {
-        winstonLogger.warn('⚠️ TransactionService: Event emission failed (non-blocking)', {
-          campaignId,
-          error: eventError.message,
-        });
+        winstonLogger.warn('Telling the owner about a gift failed', { campaignId, error: eventError.message });
       }
 
-      // ===== RETURN SUCCESS =====
-      const returnData = {
-        success: true,
-        data: {
-          transaction_id: transaction.transaction_id,
-          _id: transaction._id,
-          status: transaction.status, // 'pending'
-          amount_cents: transaction.amount_cents,
-          platform_fee_cents: transaction.platform_fee_cents,
-          net_amount_cents: transaction.net_amount_cents,
-          requires_confirmation: true,
-        },
-        message:
-          'Donation recorded. Send your payment to the creator, then it will appear once the creator confirms they received it.',
-      };
-
-      return returnData;
+      return { success: true, data: this._giftReceipt(transaction), record: transaction };
     } catch (error) {
-      // ✅ NEW: Automatic rollback on any error (only if session is still active)
-      try {
-        await session.abortTransaction();
-      } catch (abortError) {
-        winstonLogger.warn('⚠️ TransactionService: Session cleanup (transaction already committed or ended)', {
-          abortError: abortError.message,
-        });
+      // The same gift arrived twice at once and the other copy was saved first.
+      if (error.code === 11000) {
+        const earlier = await alreadySent();
+        if (earlier) return earlier;
       }
-      
-      try {
-        session.endSession();
-      } catch (endError) {
-        winstonLogger.warn('⚠️ TransactionService: Session end failed', {
-          endError: endError.message,
-        });
-      }
-
-      winstonLogger.error('❌ TransactionService.recordDonation: Transaction rolled back', {
-        error: error.message,
-        campaignId,
-        supporterId,
-        amountDollars: amountDollars || 'unknown',
-        timestamp: new Date().toISOString(),
-      });
-
-      console.error('recordDonation error (automatic rollback):', error.message);
-      return {
-        success: false,
-        error: error.message.split(':')[0] || 'DONATION_RECORD_FAILED',
-        message: error.message,
-      };
+      const message = error.message || 'DONATION_RECORD_FAILED';
+      if (!/^[A-Z_]+:/.test(message)) winstonLogger.error('Recording a gift failed', { error: message, campaignId });
+      return { success: false, error: message.split(':')[0], message };
     }
+  }
+
+  _giftReceipt(gift) {
+    return {
+      transaction_id: gift.transaction_id,
+      _id: gift._id,
+      status: gift.status,
+      payment_sent_at: gift.payment_sent_at || null,
+      amount_cents: gift.amount_cents,
+      platform_fee_cents: gift.platform_fee_cents,
+      net_amount_cents: gift.net_amount_cents,
+    };
   }
 
   /**
@@ -301,72 +189,62 @@ class TransactionService extends EventEmitter {
    * @param {Object} session - Mongo session for atomicity
    * @private
    */
-  async _adjustVerifiedDonationAccounting(campaignId, transaction, sign, session) {
-    const amountCents = transaction.amount_cents;
-    const supporterId = transaction.supporter_id;
-    const bucket = this._methodBucket(transaction.payment_method);
+  async _adjustVerifiedDonationAccounting(campaignId, transaction, sign, session, { leavePending = false } = {}) {
+    const cents = sign * transaction.amount_cents;
+    const donor = transaction.supporter_id;
+    const plus = (path, by) => ({ $max: [0, { $add: [{ $ifNull: [`$${path}`, 0] }, by] }] });
 
-    // 1) Counters + per-method breakdown
-    const inc = {
-      'metrics.total_donations': sign,
-      'metrics.total_donation_amount': sign * amountCents,
-    };
-    inc[`metrics.donations_by_method.${bucket}`] = sign;
-
-    const update = { $inc: inc };
-    if (sign > 0) {
-      update.$addToSet = { 'metrics.unique_supporters': supporterId };
-    }
-    await Campaign.findByIdAndUpdate(campaignId, update, { session });
-
-    // 2) Unique-supporter removal on reversal — but only if this donor has no
-    //    OTHER verified donation on the campaign, so we never undercount.
-    if (sign < 0) {
-      const otherVerified = await Transaction.countDocuments({
+    // Someone whose only gift was taken back is no longer a supporter.
+    const stillGiving =
+      sign > 0 ||
+      (await Transaction.exists({
         campaign_id: campaignId,
-        supporter_id: supporterId,
+        supporter_id: donor,
         transaction_type: 'donation',
         status: 'verified',
         _id: { $ne: transaction._id },
-      }).session(session);
+      }).session(session));
 
-      if (otherVerified === 0) {
-        await Campaign.findByIdAndUpdate(
-          campaignId,
-          { $pull: { 'metrics.unique_supporters': supporterId } },
-          { session }
-        );
-      }
-    }
-
-    // 3) Fundraising goal current_amount (clamped at >= 0 on reversal)
-    await Campaign.findByIdAndUpdate(
-      campaignId,
+    // One write for every total, so they can never disagree with each other.
+    const bucket = `metrics.donations_by_method.${this._methodBucket(transaction.payment_method)}`;
+    await Campaign.collection.updateOne(
+      { _id: new mongoose.Types.ObjectId(String(campaignId)) },
       [
         {
           $set: {
+            'metrics.total_donations': plus('metrics.total_donations', sign),
+            'metrics.total_donation_amount': plus('metrics.total_donation_amount', cents),
+            [bucket]: plus(bucket, sign),
+            ...(leavePending && {
+              'metrics.pending_donations': plus('metrics.pending_donations', -1),
+              'metrics.pending_donation_amount': plus('metrics.pending_donation_amount', -transaction.amount_cents),
+            }),
+            'metrics.unique_supporters': {
+              // Older records hold these as text, so compare everyone as text:
+              // otherwise a returned gift leaves its donor counted.
+              [stillGiving ? '$setUnion' : '$setDifference']: [
+                {
+                  $map: {
+                    input: { $ifNull: ['$metrics.unique_supporters', []] },
+                    as: 'who',
+                    in: { $toString: '$$who' },
+                  },
+                },
+                [String(donor)],
+              ],
+            },
             goals: {
               $map: {
-                input: '$goals',
+                input: { $ifNull: ['$goals', []] },
                 as: 'goal',
                 in: {
                   $cond: [
                     { $eq: ['$$goal.goal_type', 'fundraising'] },
                     {
-                      goal_type: '$$goal.goal_type',
-                      goal_name: '$$goal.goal_name',
-                      target_amount: '$$goal.target_amount',
-                      current_amount: {
-                        $max: [
-                          0,
-                          {
-                            $add: [
-                              { $ifNull: ['$$goal.current_amount', 0] },
-                              sign * amountCents,
-                            ],
-                          },
-                        ],
-                      },
+                      $mergeObjects: [
+                        '$$goal',
+                        { current_amount: { $max: [0, { $add: [{ $ifNull: ['$$goal.current_amount', 0] }, cents] }] } },
+                      ],
                     },
                     '$$goal',
                   ],
@@ -376,32 +254,21 @@ class TransactionService extends EventEmitter {
             updated_at: new Date(),
           },
         },
+        {
+          $set: {
+            total_donors: { $size: '$metrics.unique_supporters' },
+            average_donation: {
+              $cond: [
+                { $gt: ['$metrics.total_donations', 0] },
+                { $round: [{ $divide: ['$metrics.total_donation_amount', '$metrics.total_donations'] }, 0] },
+                0,
+              ],
+            },
+          },
+        },
       ],
       { session }
     );
-
-    // 4) Recompute denormalized top-level aggregates from the fresh metrics
-    const fresh = await Campaign.findById(campaignId).session(session);
-    const totalDonations = fresh.metrics.total_donations || 0;
-    const totalDonationAmount = fresh.metrics.total_donation_amount || 0;
-    const uniqueDonors = fresh.metrics.unique_supporters?.length || 0;
-    const avgDonation = totalDonations > 0 ? Math.round(totalDonationAmount / totalDonations) : 0;
-
-    // NOTE: the canonical count/amount live in metrics.total_donations (count)
-    // and metrics.total_donation_amount (amount). We intentionally do NOT mirror
-    // them into a root `total_donations` field — that name is ambiguous and the
-    // field isn't in the schema (strict mode would drop the write anyway).
-    // `total_donors` and `average_donation` ARE real schema fields, so keep them.
-    await Campaign.findByIdAndUpdate(
-      campaignId,
-      {
-        total_donors: uniqueDonors,
-        average_donation: avgDonation,
-      },
-      { session }
-    );
-
-    return fresh;
   }
 
   /**
@@ -420,7 +287,7 @@ class TransactionService extends EventEmitter {
     if (!actor) {
       throw new Error('UNAUTHORIZED: Actor not found');
     }
-    const isAdmin = !!(actor.is_admin || (Array.isArray(actor.roles) && actor.roles.includes('admin')));
+    const isAdmin = actor.role === 'admin' && hasPermission(resolvePermissions(actor.admin_roles), PERMISSIONS.FINANCE_ACT);
     const isCreator = campaign.creator_id.toString() === actorId.toString();
     if (!isAdmin && !isCreator) {
       throw new Error('UNAUTHORIZED: Only the campaign creator or an admin can confirm or reject donations');
@@ -440,70 +307,33 @@ class TransactionService extends EventEmitter {
    * @returns {Promise<Object>} Verified transaction
    */
   async verifyTransaction(transactionId, actorId) {
-    const session = await mongoose.startSession();
-    session.startTransaction();
-    let transaction;
-    let campaign;
-    let actorRole = 'admin';
-    try {
-      transaction = await Transaction.findById(transactionId).session(session);
-      if (!transaction) {
-        throw new Error('TRANSACTION_NOT_FOUND: Transaction does not exist');
-      }
-      if (transaction.transaction_type !== 'donation') {
-        throw new Error('INVALID_TYPE: Only donations can be confirmed here');
-      }
-      if (transaction.status !== 'pending') {
-        throw new Error(`INVALID_STATE: Cannot confirm ${transaction.status} transaction`);
-      }
+    // Who and what, read together before the transaction so its owner isn't kept
+    // waiting. Whether the gift is still waiting is checked again inside it.
+    let transaction = await this._openGift(transactionId, null);
+    const [campaign, supporter] = await Promise.all([
+      Campaign.findById(transaction.campaign_id).select('creator_id metrics.total_donations metrics.total_donation_amount').lean(),
+      User.exists({ _id: transaction.supporter_id }),
+    ]);
+    if (!campaign) throw new Error('CAMPAIGN_DELETED: Associated campaign no longer exists');
+    const { role: actorRole } = await this._resolveDonationActor(actorId, campaign);
 
-      campaign = await Campaign.findById(transaction.campaign_id).session(session);
-      if (!campaign) {
-        throw new Error('CAMPAIGN_DELETED: Associated campaign no longer exists');
-      }
+    await inTransaction(async (session) => {
+      transaction = await this._openGift(transactionId, session);
+      if (transaction.status !== 'pending') throw new Error(`ALREADY_DECIDED: Gift is ${transaction.status}`);
+      if (!supporter) throw new Error('SUPPORTER_DELETED: Associated supporter no longer exists');
 
-      // Authorization: creator or admin
-      const actor = await this._resolveDonationActor(actorId, campaign);
-      actorRole = actor.role;
-
-      const supporter = await User.findById(transaction.supporter_id).session(session);
-      if (!supporter) {
-        throw new Error('SUPPORTER_DELETED: Associated supporter no longer exists');
-      }
-
-      // Spot-check: flag (don't block) an unusually large donation
-      const avgDonation = campaign.metrics?.total_donations > 0
-        ? campaign.metrics.total_donation_amount / campaign.metrics.total_donations / 100
-        : 0;
+      const avgDonation =
+        campaign.metrics?.total_donations > 0
+          ? campaign.metrics.total_donation_amount / campaign.metrics.total_donations / 100
+          : 0;
       if (avgDonation > 0 && transaction.amount_dollars > avgDonation * 5) {
         transaction.addNote('warning', 'Donation 5x larger than average', actorId);
       }
 
-      // Move pending → verified accounting atomically:
-      // 1) drop from pending pipeline, 2) apply verified accounting (+1)
-      await Campaign.findByIdAndUpdate(
-        transaction.campaign_id,
-        {
-          $inc: {
-            'metrics.pending_donations': -1,
-            'metrics.pending_donation_amount': -transaction.amount_cents,
-          },
-        },
-        { session }
-      );
-      await this._adjustVerifiedDonationAccounting(transaction.campaign_id, transaction, +1, session);
-
+      await this._adjustVerifiedDonationAccounting(transaction.campaign_id, transaction, +1, session, { leavePending: true });
       transaction.verify(actorId, actorRole);
       await transaction.save({ session });
-
-      await session.commitTransaction();
-      session.endSession();
-    } catch (error) {
-      try { await session.abortTransaction(); } catch (_) { /* already ended */ }
-      try { session.endSession(); } catch (_) { /* noop */ }
-      console.error('verifyTransaction error:', error.message);
-      throw new Error(`VERIFY_FAILED: ${error.message}`);
-    }
+    });
 
     // ===== POST-COMMIT side effects (non-fatal; never roll back a confirmation) =====
 
@@ -531,20 +361,10 @@ class TransactionService extends EventEmitter {
       }
     }
 
-    // Boost conversion tracking — a confirmed donation is a conversion. Powers
-    // the boost dashboard's "Conversions" stat and real (revenue-based) ROI.
-    // Best-effort: tracking must never roll back a confirmed donation.
-    try {
-      const CampaignBoost = require('../models/CampaignBoost');
-      await CampaignBoost.recordBoostEvent(transaction.campaign_id, 'conversion', {
-        revenueCents: transaction.amount_cents,
-      });
-    } catch (err) {
-      winstonLogger.warn('⚠️ verifyTransaction: Boost conversion tracking failed (non-fatal)', {
-        transactionId: transaction.transaction_id,
-        error: err.message,
-      });
-    }
+    // Boost results. The owner shouldn't wait for this, and it can't undo a gift.
+    require('../models/CampaignBoost')
+      .recordBoostEvent(transaction.campaign_id, 'conversion', { revenueCents: transaction.amount_cents })
+      .catch((err) => winstonLogger.warn('Counting a gift toward a boost failed', { error: err.message }));
 
     // CA-19 milestone celebrations — only fire on confirmed totals.
     try {
@@ -582,7 +402,8 @@ class TransactionService extends EventEmitter {
     // attributed to the creator. Idempotent, so re-confirmation can't double-bill.
     try {
       const FeeTrackingService = require('./FeeTrackingService');
-      if (FeeTrackingService?.recordFee) {
+      // Donations carry no fee today, and a zero fee is nothing to owe.
+      if (FeeTrackingService?.recordFee && transaction.platform_fee_cents > 0) {
         await FeeTrackingService.recordFee({
           campaign_id: transaction.campaign_id,
           creator_id: transaction.creator_id,
@@ -620,6 +441,7 @@ class TransactionService extends EventEmitter {
         supporter_id: transaction.supporter_id,
         amount_dollars: transaction.amount_dollars,
         amount_cents: transaction.amount_cents,
+        confirmed_by_role: actorRole,
       });
     } catch (err) {
       winstonLogger.warn('⚠️ verifyTransaction: Event emission failed (non-blocking)', {
@@ -627,319 +449,234 @@ class TransactionService extends EventEmitter {
       });
     }
 
-    // CE-6: thank-you / receipt email — fires only on CONFIRMED donations, with
-    // the correct (campaign-driven) tax-deductibility note. Non-blocking.
-    try {
-      const [donor, campaign] = await Promise.all([
-        User.findById(transaction.supporter_id).select('email display_name first_name last_name').lean(),
-        Campaign.findById(transaction.campaign_id).select('title tax_deductible tax_id').lean(),
-      ]);
-      if (donor?.email) {
-        const emailService = require('../utils/emailService');
-        const donorName =
-          donor.display_name ||
-          [donor.first_name, donor.last_name].filter(Boolean).join(' ') ||
-          'Supporter';
-        await emailService.sendDonationConfirmationEmail(donor.email, {
-          campaignTitle: campaign?.title || 'a HonestNeed campaign',
-          amount: transaction.amount_cents,
-          donorName,
-          transactionId: transaction.transaction_id,
-          taxDeductible: campaign?.tax_deductible === true,
-          taxId: campaign?.tax_deductible === true ? (campaign?.tax_id || null) : null,
-        });
-      }
-    } catch (err) {
-      winstonLogger.warn('⚠️ verifyTransaction: Thank-you email failed (non-blocking)', {
-        transactionId: transaction.transaction_id,
-        error: err.message,
-      });
-    }
+    this._thankDonor(transaction).catch((err) =>
+      winstonLogger.warn('Sending a receipt email failed', { transactionId: transaction.transaction_id, error: err.message })
+    );
 
     return transaction;
   }
 
+  /** The receipt email, sent once the owner has confirmed the money arrived. */
+  async _thankDonor(transaction) {
+    const [donor, campaign] = await Promise.all([
+      User.findById(transaction.supporter_id).select('email display_name first_name last_name').lean(),
+      Campaign.findById(transaction.campaign_id).select('title tax_deductible tax_id').lean(),
+    ]);
+    if (!donor?.email) return;
+    const taxDeductible = campaign?.tax_deductible === true;
+    await require('../utils/emailService').sendDonationConfirmationEmail(donor.email, {
+      campaignTitle: campaign?.title || 'an Honest Need campaign',
+      amount: transaction.amount_cents,
+      donorName: donor.display_name || [donor.first_name, donor.last_name].filter(Boolean).join(' ') || 'there',
+      transactionId: transaction.transaction_id,
+      taxDeductible,
+      taxId: (taxDeductible && campaign.tax_id) || null,
+    });
+  }
+
+  /** Reads a gift inside a transaction. */
+  async _openGift(transactionId, session) {
+    const transaction = await Transaction.findById(transactionId).session(session);
+    if (!transaction) throw new Error('TRANSACTION_NOT_FOUND: Transaction does not exist');
+    if (transaction.transaction_type !== 'donation') throw new Error('INVALID_TYPE: Not a donation');
+    return transaction;
+  }
+
+  async _leavePending(transaction, session) {
+    await Campaign.findByIdAndUpdate(
+      transaction.campaign_id,
+      {
+        $inc: {
+          'metrics.pending_donations': -1,
+          'metrics.pending_donation_amount': -transaction.amount_cents,
+        },
+      },
+      { session }
+    );
+  }
+
+  /** Takes a gift back out of whichever total it was counted in. */
+  async _uncount(transaction, session) {
+    if (transaction.status === 'pending') return this._leavePending(transaction, session);
+    if (transaction.status === 'verified')
+      return this._adjustVerifiedDonationAccounting(transaction.campaign_id, transaction, -1, session);
+    throw new Error(`ALREADY_DECIDED: Gift is ${transaction.status}`);
+  }
+
+  /** After a counted gift is taken back: undo its fee and any sharing reward it earned. */
+  async _afterUncount(transaction, wasVerified, why, actorId) {
+    if (!wasVerified) return;
+    try {
+      const FeeTrackingService = require('./FeeTrackingService');
+      if (transaction.platform_fee_cents > 0) await FeeTrackingService.reverseFee(transaction._id, why, actorId);
+    } catch (err) {
+      winstonLogger.warn('Fee reversal failed (non-blocking)', { transactionId: transaction.transaction_id, error: err.message });
+    }
+    await ShareRewardService.withdrawForDonation(transaction._id);
+  }
+
+  async _tell(userId, type, transaction, extra = {}) {
+    try {
+      const campaign = await Campaign.findById(transaction.campaign_id).select('title').lean();
+      await NotificationDispatcher.notify({
+        userId,
+        type,
+        data: {
+          campaign_id: transaction.campaign_id,
+          campaign_title: campaign?.title,
+          amount_cents: transaction.amount_cents,
+          ...extra,
+        },
+      });
+    } catch (err) {
+      winstonLogger.warn('Could not send a notice about a gift', { type, error: err.message });
+    }
+  }
+
   /**
-   * Reject a manual donation (creator or admin) — reversible.
-   * If the donation was still `pending`, only the pending pipeline is reduced.
-   * If it had already been `verified`, the full verified accounting is reversed
-   * (fixes F-2: rejected/charged-back donations no longer leave inflated totals).
-   *
-   * @param {ObjectId} transactionId - Transaction _id
-   * @param {ObjectId} actorId - Creator or admin rejecting
-   * @param {String} reason - Required rejection reason
-   * @returns {Promise<Object>} Rejected transaction
+   * The owner (or staff) says a gift never arrived. Works on waiting gifts and
+   * on ones confirmed by mistake.
    */
   async rejectTransaction(transactionId, actorId, reason) {
-    if (!reason || reason.trim().length === 0) {
-      throw new Error('REJECT_FAILED: REASON_REQUIRED: Rejection reason is required');
-    }
-
-    const session = await mongoose.startSession();
-    session.startTransaction();
+    if (!reason || !reason.trim()) throw new Error('REASON_REQUIRED: Rejection reason is required');
     let transaction;
     let wasVerified = false;
-    try {
-      transaction = await Transaction.findById(transactionId).session(session);
-      if (!transaction) {
-        throw new Error('TRANSACTION_NOT_FOUND: Transaction does not exist');
-      }
-      if (transaction.transaction_type !== 'donation') {
-        throw new Error('INVALID_TYPE: Only donations can be rejected here');
-      }
-      if (transaction.status !== 'pending' && transaction.status !== 'verified') {
-        throw new Error(`INVALID_STATE: Cannot reject ${transaction.status} transaction`);
-      }
-      wasVerified = transaction.status === 'verified';
-
-      const campaign = await Campaign.findById(transaction.campaign_id).session(session);
-      if (!campaign) {
-        throw new Error('CAMPAIGN_DELETED: Associated campaign no longer exists');
-      }
-
-      // Authorization: creator or admin
-      await this._resolveDonationActor(actorId, campaign);
-
-      if (transaction.status === 'pending') {
-        // Only in the pending pipeline — remove it from there.
-        await Campaign.findByIdAndUpdate(
-          transaction.campaign_id,
-          {
-            $inc: {
-              'metrics.pending_donations': -1,
-              'metrics.pending_donation_amount': -transaction.amount_cents,
-            },
-          },
-          { session }
-        );
-      } else {
-        // Was verified and publicly counted — reverse the full accounting.
-        await this._adjustVerifiedDonationAccounting(transaction.campaign_id, transaction, -1, session);
-      }
-
-      transaction.reject(actorId, reason);
-      await transaction.save({ session });
-
-      await session.commitTransaction();
-      session.endSession();
-    } catch (error) {
-      try { await session.abortTransaction(); } catch (_) { /* already ended */ }
-      try { session.endSession(); } catch (_) { /* noop */ }
-      console.error('rejectTransaction error:', error.message);
-      // Preserve REASON_REQUIRED prefix passthrough; otherwise wrap.
-      if (error.message.startsWith('REJECT_FAILED:')) throw error;
-      throw new Error(`REJECT_FAILED: ${error.message}`);
-    }
-
-    // ===== POST-COMMIT side effects (non-fatal) =====
-
-    // CF-3: if the donation had been confirmed, a platform fee was recorded as
-    // owed — reverse it so the creator is no longer billed for a rejected /
-    // charged-back donation. (Pending donations never recorded a fee.)
-    if (wasVerified) {
-      try {
-        const FeeTrackingService = require('./FeeTrackingService');
-        await FeeTrackingService.reverseFee(transaction._id, `Donation rejected: ${reason}`, actorId);
-      } catch (err) {
-        winstonLogger.warn('⚠️ rejectTransaction: Fee reversal failed (non-blocking)', {
-          transactionId: transaction.transaction_id,
-          error: err.message,
-        });
-      }
-    }
-
-    try {
-      this.emit('transaction:rejected', {
-        transaction_id: transaction.transaction_id,
-        campaign_id: transaction.campaign_id,
-        supporter_id: transaction.supporter_id,
-        reason,
-        amount_dollars: transaction.amount_dollars,
-      });
-    } catch (err) {
-      winstonLogger.warn('⚠️ rejectTransaction: Event emission failed (non-blocking)', {
-        error: err.message,
-      });
-    }
-
-    try {
-      if (this.notificationService?.notify) {
-        await this.notificationService.notify(transaction.supporter_id, {
-          type: 'donation_rejected',
-          title: 'Donation Not Confirmed',
-          message: `Your donation of $${transaction.amount_dollars} was not confirmed by the campaign. Reason: ${reason}`,
-          transaction_id: transaction.transaction_id,
-        });
-      }
-    } catch (err) {
-      winstonLogger.warn('⚠️ rejectTransaction: Notification failed (non-blocking)', {
-        error: err.message,
-      });
-    }
-
-    return transaction;
-  }
-
-  /**
-   * CE-7: Donor requests a refund on their own donation.
-   * @param {ObjectId} transactionId
-   * @param {ObjectId} donorId - must be the donation's supporter
-   * @param {string} reason
-   * @returns {Promise<Object>} updated transaction
-   */
-  async requestRefund(transactionId, donorId, reason) {
-    if (!reason || reason.trim().length === 0) {
-      throw new Error('REASON_REQUIRED: A refund reason is required');
-    }
-    const transaction = await Transaction.findById(transactionId);
-    if (!transaction) throw new Error('TRANSACTION_NOT_FOUND: Transaction does not exist');
-    if (transaction.transaction_type !== 'donation') {
-      throw new Error('INVALID_TYPE: Only donations can be refunded');
-    }
-    if (transaction.supporter_id.toString() !== donorId.toString()) {
-      throw new Error('UNAUTHORIZED: You can only request refunds for your own donations');
-    }
-    if (!['pending', 'verified'].includes(transaction.status)) {
-      throw new Error(`INVALID_STATE: Cannot request a refund for a ${transaction.status} donation`);
-    }
-    const rr = transaction.refund_request;
-    if (rr && rr.status === 'requested') {
-      throw new Error('INVALID_STATE: A refund request is already pending for this donation');
-    }
-    if (rr && rr.status === 'approved') {
-      throw new Error('INVALID_STATE: This donation has already been refunded');
-    }
-
-    transaction.refund_request = {
-      status: 'requested',
-      reason: reason.trim(),
-      requested_at: new Date(),
-      decided_by: null,
-      decided_at: null,
-      decision_note: null,
-    };
-    transaction.addNote('refund_requested', reason.trim(), donorId);
-    await transaction.save();
-
-    // Notify the creator that a refund request is awaiting their decision.
-    try {
-      this.emit('donation:refund_requested', {
-        transaction_id: transaction.transaction_id,
-        campaign_id: transaction.campaign_id,
-        creator_id: transaction.creator_id,
-        supporter_id: transaction.supporter_id,
-        amount_dollars: transaction.amount_dollars,
-        reason: reason.trim(),
-      });
-    } catch (_) { /* non-blocking */ }
-
-    return transaction;
-  }
-
-  /**
-   * CE-7: Creator/admin decides a donor's refund request.
-   * Approve = money returned off-platform; donation reversed (accounting + fee)
-   * and marked `refunded`. Decline = request closed with a note. Reversible &
-   * consistent with reject/verify accounting.
-   *
-   * @param {ObjectId} transactionId
-   * @param {ObjectId} actorId - creator or admin
-   * @param {'approve'|'decline'} decision
-   * @param {string} [note]
-   * @returns {Promise<Object>} updated transaction
-   */
-  async decideRefundRequest(transactionId, actorId, decision, note = '') {
-    if (!['approve', 'decline'].includes(decision)) {
-      throw new Error('INVALID_DECISION: decision must be "approve" or "decline"');
-    }
-
-    const session = await mongoose.startSession();
-    session.startTransaction();
-    let transaction;
-    let didReverseVerified = false;
-    try {
-      transaction = await Transaction.findById(transactionId).session(session);
-      if (!transaction) throw new Error('TRANSACTION_NOT_FOUND: Transaction does not exist');
-      if (transaction.transaction_type !== 'donation') {
-        throw new Error('INVALID_TYPE: Only donations can be refunded');
-      }
-      if (!transaction.refund_request || transaction.refund_request.status !== 'requested') {
-        throw new Error('INVALID_STATE: No pending refund request for this donation');
-      }
-
+    await inTransaction(async (session) => {
+      transaction = await this._openGift(transactionId, session);
       const campaign = await Campaign.findById(transaction.campaign_id).session(session);
       if (!campaign) throw new Error('CAMPAIGN_DELETED: Associated campaign no longer exists');
-
-      // Authorization: campaign creator or admin
       await this._resolveDonationActor(actorId, campaign);
 
-      if (decision === 'approve') {
-        if (transaction.status === 'verified') {
-          // Was publicly counted — reverse the full accounting.
-          await this._adjustVerifiedDonationAccounting(transaction.campaign_id, transaction, -1, session);
-          didReverseVerified = true;
-        } else if (transaction.status === 'pending') {
-          // Only in the pending pipeline — drop it from there.
-          await Campaign.findByIdAndUpdate(
-            transaction.campaign_id,
-            { $inc: { 'metrics.pending_donations': -1, 'metrics.pending_donation_amount': -transaction.amount_cents } },
-            { session }
-          );
-        } else {
-          throw new Error(`INVALID_STATE: Cannot refund a ${transaction.status} donation`);
-        }
+      wasVerified = transaction.status === 'verified';
+      await this._uncount(transaction, session);
+      if (transaction.refund_request?.status === 'requested') {
+        transaction.refund_request.status = 'declined';
+        transaction.refund_request.decided_by = actorId;
+        transaction.refund_request.decided_at = new Date();
+        transaction.refund_request.decision_note = 'The money never arrived.';
+      }
+      transaction.reject(actorId, reason.trim());
+      await transaction.save({ session });
+    });
 
-        transaction.status = 'refunded';
-        transaction.refund_reason = transaction.refund_request.reason || 'Donor refund request approved';
-        transaction.refunded_by = actorId;
-        transaction.refunded_at = new Date();
+    await this._afterUncount(transaction, wasVerified, `Donation rejected: ${reason}`, actorId);
+    this.emit('transaction:rejected', {
+      transaction_id: transaction.transaction_id,
+      campaign_id: transaction.campaign_id,
+      supporter_id: transaction.supporter_id,
+      reason,
+      amount_dollars: transaction.amount_dollars,
+    });
+    await this._tell(transaction.supporter_id, 'donation_rejected', transaction, { reason: reason.trim() });
+    return transaction;
+  }
+
+  /** The person who gave asks for their gift back. */
+  async requestRefund(transactionId, donorId, reason) {
+    if (!reason || !reason.trim()) throw new Error('REASON_REQUIRED: A refund reason is required');
+    const transaction = await Transaction.findById(transactionId);
+    // Someone else's gift looks exactly like one that doesn't exist.
+    if (!transaction || String(transaction.supporter_id) !== String(donorId))
+      throw new Error('TRANSACTION_NOT_FOUND: Transaction does not exist');
+    if (transaction.transaction_type !== 'donation') throw new Error('INVALID_TYPE: Not a donation');
+
+    const updated = await Transaction.findOneAndUpdate(
+      {
+        _id: transaction._id,
+        status: { $in: ['pending', 'verified'] },
+        'refund_request.status': { $nin: ['requested', 'approved'] },
+      },
+      {
+        $set: {
+          refund_request: {
+            status: 'requested',
+            reason: reason.trim(),
+            requested_at: new Date(),
+            decided_by: null,
+            decided_at: null,
+            decision_note: null,
+          },
+        },
+        $push: { notes: { action: 'refund_requested', detail: reason.trim(), performed_by: donorId, timestamp: new Date() } },
+      },
+      { new: true, runValidators: true }
+    );
+    if (!updated)
+      throw new Error(
+        transaction.refund_request?.status === 'requested' || ['pending', 'verified'].includes(transaction.status)
+          ? 'REFUND_PENDING: Already asked'
+          : `NOT_REFUNDABLE: Gift is ${transaction.status}`
+      );
+
+    this.emit('donation:refund_requested', {
+      transaction_id: updated.transaction_id,
+      campaign_id: updated.campaign_id,
+      creator_id: updated.creator_id,
+      supporter_id: updated.supporter_id,
+      amount_dollars: updated.amount_dollars,
+      reason: reason.trim(),
+    });
+    await this._tell(updated.creator_id, 'refund_requested', updated, { reason: reason.trim() });
+    return updated;
+  }
+
+  /** The owner (or staff) answers a refund request. */
+  async decideRefundRequest(transactionId, actorId, decision, note = '') {
+    if (!['approve', 'decline'].includes(decision)) throw new Error('INVALID_DECISION: approve or decline');
+    if (decision === 'approve') return this._giveBack(transactionId, actorId, { note, asked: true });
+
+    let transaction;
+    await inTransaction(async (session) => {
+      transaction = await this._openGift(transactionId, session);
+      await this._refundActor(transaction, actorId, session);
+      if (transaction.refund_request?.status !== 'requested') throw new Error('NO_REFUND_REQUEST: Nothing to answer');
+      transaction.refund_request.status = 'declined';
+      transaction.refund_request.decided_by = actorId;
+      transaction.refund_request.decided_at = new Date();
+      transaction.refund_request.decision_note = note || null;
+      transaction.addNote('refund_declined', note || 'Refund request declined', actorId);
+      await transaction.save({ session });
+    });
+    this.emit('donation:refund_declined', { transaction_id: transaction.transaction_id, campaign_id: transaction.campaign_id });
+    await this._tell(transaction.supporter_id, 'refund_declined', transaction, { reason: note || undefined });
+    return transaction;
+  }
+
+  /** The owner gives a gift back without being asked. */
+  async refundDonation(transactionId, actorId, reason) {
+    return this._giveBack(transactionId, actorId, { note: reason, asked: false });
+  }
+
+  async _refundActor(transaction, actorId, session) {
+    const campaign = await Campaign.findById(transaction.campaign_id).session(session);
+    if (!campaign) throw new Error('CAMPAIGN_DELETED: Associated campaign no longer exists');
+    return this._resolveDonationActor(actorId, campaign);
+  }
+
+  async _giveBack(transactionId, actorId, { note = '', asked }) {
+    let transaction;
+    let wasVerified = false;
+    await inTransaction(async (session) => {
+      transaction = await this._openGift(transactionId, session);
+      await this._refundActor(transaction, actorId, session);
+      const wasAsked = transaction.refund_request?.status === 'requested';
+      if (asked && !wasAsked) throw new Error('NO_REFUND_REQUEST: Nothing to answer');
+
+      wasVerified = transaction.status === 'verified';
+      await this._uncount(transaction, session);
+      transaction.refund(actorId, (wasAsked && transaction.refund_request.reason) || note || 'Given back by the owner');
+      if (wasAsked) {
         transaction.refund_request.status = 'approved';
         transaction.refund_request.decided_by = actorId;
         transaction.refund_request.decided_at = new Date();
         transaction.refund_request.decision_note = note || null;
-        transaction.addNote('refund_approved', note || 'Refund request approved', actorId);
-      } else {
-        transaction.refund_request.status = 'declined';
-        transaction.refund_request.decided_by = actorId;
-        transaction.refund_request.decided_at = new Date();
-        transaction.refund_request.decision_note = note || null;
-        transaction.addNote('refund_declined', note || 'Refund request declined', actorId);
       }
-
       await transaction.save({ session });
-      await session.commitTransaction();
-      session.endSession();
-    } catch (error) {
-      try { await session.abortTransaction(); } catch (_) { /* already ended */ }
-      try { session.endSession(); } catch (_) { /* noop */ }
-      throw new Error(`REFUND_DECISION_FAILED: ${error.message}`);
-    }
+    });
 
-    // ===== POST-COMMIT (non-fatal) =====
-    // Reverse the owed platform fee for a refunded, previously-verified donation.
-    if (decision === 'approve' && didReverseVerified) {
-      try {
-        const FeeTrackingService = require('./FeeTrackingService');
-        await FeeTrackingService.reverseFee(transaction._id, 'Donation refunded (donor request)', actorId);
-      } catch (err) {
-        winstonLogger.warn('⚠️ decideRefundRequest: fee reversal failed (non-blocking)', {
-          transactionId: transaction.transaction_id,
-          error: err.message,
-        });
-      }
-    }
-
-    try {
-      this.emit(decision === 'approve' ? 'donation:refunded' : 'donation:refund_declined', {
-        transaction_id: transaction.transaction_id,
-        campaign_id: transaction.campaign_id,
-        supporter_id: transaction.supporter_id,
-        decided_by: actorId,
-        amount_dollars: transaction.amount_dollars,
-        note: note || null,
-      });
-    } catch (_) { /* non-blocking */ }
-
+    await this._afterUncount(transaction, wasVerified, 'Donation refunded', actorId);
+    this.emit('donation:refunded', { transaction_id: transaction.transaction_id, campaign_id: transaction.campaign_id });
+    await this._tell(transaction.supporter_id, 'refund_approved', transaction, { reason: note || undefined });
     return transaction;
   }
 
@@ -975,7 +712,7 @@ class TransactionService extends EventEmitter {
         .sort({ 'refund_request.requested_at': -1 })
         .skip(skip)
         .limit(limit)
-        .populate('supporter_id', 'email display_name first_name last_name')
+        .populate('supporter_id', 'display_name')
         .lean(),
       Transaction.countDocuments(query),
     ]);
@@ -983,13 +720,12 @@ class TransactionService extends EventEmitter {
     const requests = rows.map((t) => {
       const d = t.supporter_id;
       const donorName = d
-        ? (d.display_name || [d.first_name, d.last_name].filter(Boolean).join(' ') || d.email || 'Donor')
+        ? (d.display_name || 'Someone')
         : 'Deleted user';
       return {
         transaction_id: t.transaction_id,
         _id: t._id,
         donor_name: donorName,
-        donor_email: d?.email || null,
         amount_dollars: (t.amount_cents / 100).toFixed(2),
         amount_cents: t.amount_cents,
         donation_status: t.status,
@@ -1074,7 +810,7 @@ class TransactionService extends EventEmitter {
   async getAllTransactions(adminId, filters = {}) {
     // Check admin permission
     const admin = await User.findById(adminId);
-    if (!admin || !admin.is_admin) {
+    if (admin?.role !== 'admin') {
       throw new Error('UNAUTHORIZED: Only admins can view all transactions');
     }
 

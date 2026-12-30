@@ -7,7 +7,8 @@ const mongoose = require('mongoose');
 const Campaign = require('../models/Campaign');
 const CampaignService = require('../services/CampaignService');
 
-const dbUri = process.env.MONGODB_URI || 'mongodb+srv://adeniyiayomikun6_db_user:qJ1ItI9GpNLu8lPf@honestneed.c8b8l3w.mongodb.net/honestneed?retryWrites=true&w=majority';
+const dbUri = process.env.MONGODB_URI;
+if (!dbUri) throw new Error('Set MONGODB_URI first');
 
 async function fixCampaignPaymentMethods() {
   try {

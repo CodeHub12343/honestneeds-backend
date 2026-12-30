@@ -1,18 +1,17 @@
-/**
- * Community feed routes — mounted at /api/community by src/app.js.
- * Phase 4 scope: posts only. Likes/comments come later.
- */
+/** Community posts, likes and comments. Mounted at /api/community. */
 
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 
 const { authMiddleware, optionalAuthMiddleware } = require('../middleware/authMiddleware');
-const { requireAdmin } = require('../middleware/adminAuth');
-const requireAdminRoles = require('../middleware/requireAdminRoles');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 const CommunityFeedService = require('../services/CommunityFeedService');
 const winstonLogger = require('../utils/winstonLogger');
 
 const router = express.Router();
+
+/** Rate-limit replies in the same shape as every other error. */
+const limited = (message) => ({ success: false, error: { code: 'RATE_LIMITED', message } });
 
 const postLimiter = rateLimit({
   windowMs: 24 * 60 * 60 * 1000,
@@ -20,7 +19,7 @@ const postLimiter = rateLimit({
   keyGenerator: (req) => String(req.user && req.user.userId),
   standardHeaders: true,
   legacyHeaders: false,
-  message: 'Too many posts today. Please try again tomorrow.',
+  message: limited('You’ve posted a lot today. Please try again tomorrow.'),
 });
 
 function fail(res, err, context) {
@@ -30,7 +29,7 @@ function fail(res, err, context) {
   }
   return res.status(statusCode).json({
     success: false,
-    error: { code: err?.code || 'COMMUNITY_ERROR', message: err?.message || 'Community action failed' },
+    error: { code: err?.code || 'COMMUNITY_ERROR', message: statusCode < 500 && err?.message ? err.message : 'Something went wrong. Please try again.' },
   });
 }
 
@@ -77,9 +76,7 @@ router.delete('/posts/:id', authMiddleware, async (req, res) => {
 
 router.delete(
   '/admin/posts/:id',
-  authMiddleware,
-  requireAdmin,
-  requireAdminRoles(['moderator', 'super_admin']),
+  staff(PERMISSIONS.CONTENT_MODERATION_ACT),
   async (req, res) => {
     try {
       const doc = await CommunityFeedService.softDelete({
@@ -102,7 +99,7 @@ const likeLimiter = rateLimit({
   keyGenerator: (req) => String(req.user && req.user.userId),
   standardHeaders: true,
   legacyHeaders: false,
-  message: 'Slow down — too many likes.',
+  message: limited('That was a lot of likes at once. Wait a minute and try again.'),
 });
 
 router.post('/posts/:id/like', authMiddleware, likeLimiter, async (req, res) => {
@@ -125,7 +122,7 @@ const commentLimiter = rateLimit({
   keyGenerator: (req) => String(req.user && req.user.userId),
   standardHeaders: true,
   legacyHeaders: false,
-  message: 'Too many comments. Please try again later.',
+  message: limited('You’ve written a lot of comments. Please try again in an hour.'),
 });
 
 router.get('/posts/:id/comments', optionalAuthMiddleware, async (req, res) => {
@@ -134,6 +131,7 @@ router.get('/posts/:id/comments', optionalAuthMiddleware, async (req, res) => {
       postId: req.params.id,
       cursor: req.query.cursor || null,
       limit: parseInt(req.query.limit, 10) || 30,
+      viewerId: req.user && req.user.userId,
     });
     res.status(200).json({ success: true, ...data });
   } catch (err) {
@@ -168,5 +166,23 @@ router.delete('/comments/:id', authMiddleware, async (req, res) => {
     fail(res, err, 'deleteComment');
   }
 });
+
+router.delete(
+  '/admin/comments/:id',
+  staff(PERMISSIONS.CONTENT_MODERATION_ACT),
+  async (req, res) => {
+    try {
+      const doc = await CommunityFeedService.deleteComment({
+        commentId: req.params.id,
+        actorId: req.user.userId,
+        isAdmin: true,
+        req,
+      });
+      res.status(200).json({ success: true, data: doc });
+    } catch (err) {
+      fail(res, err, 'adminDeleteComment');
+    }
+  }
+);
 
 module.exports = router;

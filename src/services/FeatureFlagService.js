@@ -60,14 +60,14 @@ const FLAG_DEFINITIONS = {
     type: 'boolean',
     default: true,
     label: 'Creator upgrade',
-    description: 'Lets a campaign owner upgrade their own Free Campaign to a Share Campaign.',
+    description: 'Lets owners turn their own campaign into one that pays people to share it.',
   },
   campaign_upgrade_sponsor: {
     type: 'boolean',
     default: true,
     label: 'Sponsored upgrade requests',
     description:
-      'Lets qualified supporters ask a creator to turn their campaign into a Share Campaign.',
+      'Lets supporters ask an owner to start paying people to share.',
   },
   campaign_upgrade_admin: {
     type: 'boolean',
@@ -84,17 +84,17 @@ const FLAG_DEFINITIONS = {
   community_boost_ranking: {
     type: 'boolean',
     default: false,
-    label: 'Community boost affects ranking',
+    label: 'Free boosts change the order',
     description:
-      'Whether community boost score influences the trending sort. Off by default: enable only after watching paid-boost conversions, since this is the step that could cannibalise the paid tier.',
+      'Free boosts from other people move a campaign up the trending list. Off by default, because it competes with the paid Standard plan.',
   },
   share_campaign_payout_gate: {
     type: 'mode',
     modes: GATE_MODES,
     default: 'warn',
-    label: 'Payout method gate on campaign creation',
+    label: 'Ask for a payout method before starting a campaign',
     description:
-      'off = no check; warn = measure who would be blocked but let them through; enforce = refuse. Start on warn, read the block rate, then enforce.',
+      'Whether an owner needs a way to be paid before starting a campaign. Off: no check. Warn: only counts who is missing one. Enforce: they can’t start without it.',
   },
 
   // Phase 2 — Persona-hosted identity verification. Off by default so a bad
@@ -104,9 +104,9 @@ const FLAG_DEFINITIONS = {
   persona_identity_v1: {
     type: 'boolean',
     default: false,
-    label: 'Persona identity verification',
+    label: 'ID checks by Persona',
     description:
-      'When ON, new verifications flow through the Persona hosted inquiry. When OFF, callers fall back to the legacy upload + manual review flow. Scoped payloads supported.',
+      'On: a company called Persona checks people’s ID, which needs an account with them. Off: people upload photos and your staff check them.',
   },
 
   // Phase 6 — video promo rewards kill switch. OFF by default: a new deploy
@@ -115,9 +115,9 @@ const FLAG_DEFINITIONS = {
   video_promo_rewards: {
     type: 'boolean',
     default: false,
-    label: 'Video promo rewards',
+    label: 'Credit for sharing videos',
     description:
-      'Master kill switch for the Phase 6 share-to-earn flow. When OFF the share endpoint still records the share, no reward is reserved, and no funds move.',
+      'Offers members credit for sharing videos. Leave this off: there is no way to check or pay that credit yet.',
   },
 };
 

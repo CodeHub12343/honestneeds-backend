@@ -1,7 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const SimpleSweepstakesController = require('../controllers/SimpleSweepstakesController');
-const { authenticate, requireAdmin } = require('../middleware/authMiddleware');
+const { authenticate } = require('../middleware/authMiddleware');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 
 /**
  * Simplified Sweepstakes Routes
@@ -93,7 +94,7 @@ router.get('/current', SimpleSweepstakesController.getCurrentSweepstakes);
  * - 403: Not admin
  * - 500: Server error
  */
-router.get('/admin/all', requireAdmin, SimpleSweepstakesController.getAllSweepstakes);
+router.get('/admin/all', staff(PERMISSIONS.FINANCE_VIEW), SimpleSweepstakesController.getAllSweepstakes);
 
 /**
  * POST /admin/sweepstakes
@@ -125,7 +126,7 @@ router.get('/admin/all', requireAdmin, SimpleSweepstakesController.getAllSweepst
  * - 401: Not admin
  * - 409: Sweepstakes already exists for month
  */
-router.post('/admin/sweepstakes', requireAdmin, SimpleSweepstakesController.createSweepstakes);
+router.post('/admin/sweepstakes', staff(PERMISSIONS.FINANCE_ACT), SimpleSweepstakesController.createSweepstakes);
 
 // ============================================
 // AUTHENTICATED ROUTES (/:id routes come last)
@@ -248,7 +249,7 @@ router.post('/:id/claim', authenticate, SimpleSweepstakesController.claimPrize);
  * - 404: Sweepstakes not found
  * - 409: Can't select winner for current status
  */
-router.post('/:id/select-winner', requireAdmin, SimpleSweepstakesController.selectWinner);
+router.post('/:id/select-winner', staff(PERMISSIONS.FINANCE_ACT), SimpleSweepstakesController.selectWinner);
 
 /**
  * GET /admin/sweepstakes/:id/claims
@@ -280,7 +281,7 @@ router.post('/:id/select-winner', requireAdmin, SimpleSweepstakesController.sele
  *   }
  * }
  */
-router.get('/:id/claims', requireAdmin, SimpleSweepstakesController.getClaimsForSweepstakes);
+router.get('/:id/claims', staff(PERMISSIONS.FINANCE_VIEW), SimpleSweepstakesController.getClaimsForSweepstakes);
 
 /**
  * PUT /admin/sweepstakes/:id/claims/:claimId/approve
@@ -304,7 +305,7 @@ router.get('/:id/claims', requireAdmin, SimpleSweepstakesController.getClaimsFor
  *   }
  * }
  */
-router.put('/:id/claims/:claimId/approve', requireAdmin, SimpleSweepstakesController.approveClaim);
+router.put('/:id/claims/:claimId/approve', staff(PERMISSIONS.FINANCE_ACT), SimpleSweepstakesController.approveClaim);
 
 /**
  * PUT /admin/sweepstakes/:id/claims/:claimId/reject
@@ -329,6 +330,10 @@ router.put('/:id/claims/:claimId/approve', requireAdmin, SimpleSweepstakesContro
  *   }
  * }
  */
-router.put('/:id/claims/:claimId/reject', requireAdmin, SimpleSweepstakesController.rejectClaim);
+router.put('/:id/claims/:claimId/reject', staff(PERMISSIONS.FINANCE_ACT), SimpleSweepstakesController.rejectClaim);
+
+router.put('/:id/claims/:claimId/paid', staff(PERMISSIONS.FINANCE_ACT), SimpleSweepstakesController.markPaid);
+
+router.post('/:id/cancel', staff(PERMISSIONS.FINANCE_ACT), SimpleSweepstakesController.cancelSweepstakes);
 
 module.exports = router;

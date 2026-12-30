@@ -10,6 +10,7 @@
  * - POST /campaigns/:campaignId/updates/:updateId/record-engagement - Record interaction
  */
 
+const mongoose = require('mongoose');
 const CampaignUpdate = require('../models/CampaignUpdate');
 const Campaign = require('../models/Campaign');
 const winstonLogger = require('../utils/winstonLogger');
@@ -185,11 +186,9 @@ const CampaignUpdateController = {
       if (type) {
         filter.update_type = type;
       }
-      if (status) {
-        filter.status = status;
-      } else {
-        filter.status = 'published'; // Only published by default
-      }
+      // Drafts are only for the person who wrote them
+      const mine = req.user && String(campaign.creator_id) === String(req.user.id);
+      filter.status = mine && status ? status : 'published';
 
       // Build sort
       let sortOption = { created_at: -1 }; // Newest by default
@@ -258,7 +257,12 @@ const CampaignUpdateController = {
    */
   async getUpdate(req, res, next) {
     try {
-      const { campaignId, updateId } = req.params;
+      const { updateId } = req.params;
+      // The address these sit under calls it :id
+      const campaignId = req.params.campaignId || req.params.id;
+      if (!mongoose.isValidObjectId(updateId)) {
+        return res.status(404).json({ success: false, message: 'Campaign update not found' });
+      }
       const userId = req.user?.id;
 
       const campaignObjectId = await resolveCampaignObjectId(campaignId);
@@ -268,6 +272,7 @@ const CampaignUpdateController = {
             _id: updateId,
             campaign_id: campaignObjectId,
             is_deleted: false,
+            ...(req.method === 'GET' && !req.user && { status: 'published' }),
           })
         : null;
 
@@ -308,7 +313,12 @@ const CampaignUpdateController = {
    */
   async updateUpdate(req, res, next) {
     try {
-      const { campaignId, updateId } = req.params;
+      const { updateId } = req.params;
+      // The address these sit under calls it :id
+      const campaignId = req.params.campaignId || req.params.id;
+      if (!mongoose.isValidObjectId(updateId)) {
+        return res.status(404).json({ success: false, message: 'Campaign update not found' });
+      }
       const userId = req.user?.id;
 
       if (!userId) {
@@ -385,7 +395,12 @@ const CampaignUpdateController = {
    */
   async deleteUpdate(req, res, next) {
     try {
-      const { campaignId, updateId } = req.params;
+      const { updateId } = req.params;
+      // The address these sit under calls it :id
+      const campaignId = req.params.campaignId || req.params.id;
+      if (!mongoose.isValidObjectId(updateId)) {
+        return res.status(404).json({ success: false, message: 'Campaign update not found' });
+      }
       const userId = req.user?.id;
 
       if (!userId) {
@@ -450,7 +465,12 @@ const CampaignUpdateController = {
    */
   async recordEngagement(req, res, next) {
     try {
-      const { campaignId, updateId } = req.params;
+      const { updateId } = req.params;
+      // The address these sit under calls it :id
+      const campaignId = req.params.campaignId || req.params.id;
+      if (!mongoose.isValidObjectId(updateId)) {
+        return res.status(404).json({ success: false, message: 'Campaign update not found' });
+      }
       const { action } = req.body;
 
       const campaignObjectId = await resolveCampaignObjectId(campaignId);

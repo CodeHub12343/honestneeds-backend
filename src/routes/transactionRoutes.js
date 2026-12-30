@@ -1,6 +1,7 @@
 const express = require('express');
 const TransactionController = require('../controllers/TransactionController');
-const { authenticate, authorize } = require('../middleware/authMiddleware');
+const { authenticate } = require('../middleware/authMiddleware');
+const { staff, PERMISSIONS } = require('../middleware/staff');
 const { validateInput } = require('../middleware/validation');
 
 const router = express.Router();
@@ -71,8 +72,7 @@ router.get(
  */
 router.get(
   '/admin/transactions',
-  authenticate,
-  authorize('admin'),
+  staff(PERMISSIONS.FINANCE_VIEW),
   TransactionController.getAllTransactions
 );
 
@@ -88,8 +88,7 @@ router.get(
  */
 router.get(
   '/admin/transactions/:id',
-  authenticate,
-  authorize('admin'),
+  staff(PERMISSIONS.FINANCE_VIEW),
   TransactionController.getTransaction
 );
 
@@ -107,8 +106,7 @@ router.get(
  */
 router.post(
   '/admin/transactions/:id/verify',
-  authenticate,
-  authorize('admin'),
+  staff(PERMISSIONS.FINANCE_ACT),
   TransactionController.verifyTransaction
 );
 
@@ -129,8 +127,7 @@ router.post(
  */
 router.post(
   '/admin/transactions/:id/reject',
-  authenticate,
-  authorize('admin'),
+  staff(PERMISSIONS.FINANCE_ACT),
   validateInput('rejection'),
   TransactionController.rejectTransaction
 );
@@ -147,8 +144,7 @@ router.post(
  */
 router.get(
   '/admin/transactions/stats/:campaignId',
-  authenticate,
-  authorize('admin'),
+  staff(PERMISSIONS.FINANCE_VIEW),
   TransactionController.getTransactionStats
 );
 
@@ -172,8 +168,7 @@ router.get(
  */
 router.get(
   '/admin/settlements',
-  authenticate,
-  authorize('admin'),
+  staff(PERMISSIONS.FINANCE_VIEW),
   async (req, res) => {
     try {
       const FeeTrackingService = require('../services/FeeTrackingService');
@@ -259,8 +254,7 @@ router.get(
  */
 router.post(
   '/admin/settlements',
-  authenticate,
-  authorize('admin'),
+  staff(PERMISSIONS.FINANCE_ACT),
   validateInput('settlement'),
   async (req, res) => {
     try {
@@ -384,8 +378,7 @@ router.post(
  */
 router.get(
   '/admin/settlements/:settlementId',
-  authenticate,
-  authorize('admin'),
+  staff(PERMISSIONS.FINANCE_VIEW),
   async (req, res) => {
     try {
       const SettlementLedger = require('../models/SettlementLedger');
@@ -432,46 +425,6 @@ router.get(
   }
 );
 
-/**
- * Error handling middleware for this router
- */
-router.use((error, req, res, next) => {
-  console.error('Transaction Route Error:', error);
-  
-  // Handle validation errors
-  if (error.name === 'ValidationError') {
-    return res.status(400).json({
-      success: false,
-      error: 'VALIDATION_FAILED',
-      message: error.message,
-      details: error.details
-    });
-  }
-  
-  // Handle authorization errors
-  if (error.name === 'AuthorizationError') {
-    return res.status(403).json({
-      success: false,
-      error: 'FORBIDDEN',
-      message: error.message
-    });
-  }
-  
-  // Handle not found errors
-  if (error.statusCode === 404) {
-    return res.status(404).json({
-      success: false,
-      error: 'NOT_FOUND',
-      message: error.message
-    });
-  }
-  
-  // Default to 500 error
-  res.status(500).json({
-    success: false,
-    error: 'INTERNAL_ERROR',
-    message: 'An internal server error occurred'
-  });
-});
+// Errors go to the shared handler in app.js, which answers with the right status.
 
 module.exports = router;

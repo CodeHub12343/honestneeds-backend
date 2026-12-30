@@ -1,101 +1,95 @@
 /**
  * ConfigService (AD-07 Platform Configuration)
  * -------------------------------------------------------------------------
- * Read/write access to the keyed PlatformSettings documents (general,
- * moderation rules, payment config, notification settings, email templates,
- * feature flags) plus management of admin broadcast notifications.
- *
- * Default values for fee rates come from the central feeEngine so config never
- * hard-codes percentages.
+ * The settings staff can change, and messages to every member. Only settings
+ * something actually reads are offered here: a box that does nothing is worse
+ * than no box. Fees are shown, not set: they come from the feeEngine.
  */
 
 const PlatformSettings = require('../../models/PlatformSettings');
 const BroadcastNotification = require('../../models/BroadcastNotification');
+const Notification = require('../../models/Notification');
+const User = require('../../models/User');
 const AuditService = require('./AuditService');
-const FeatureFlagService = require('../FeatureFlagService');
-const {
-  PLATFORM_FEE_RATE,
-  WITHDRAWAL_FEE_RATE,
-  DONATION_FEE_RATE,
-  SHARE_RELOAD_FEE_RATE,
-} = require('../../utils/feeEngine');
+const NotificationDispatcher = require('../NotificationDispatcher');
+const { moderationRules, MODERATION_DEFAULTS } = require('../moderationRules');
+const { WITHDRAWAL_FEE_RATE, DONATION_FEE_RATE, SHARE_RELOAD_FEE_RATE } = require('../../utils/feeEngine');
 
-// Valid setting keys mirror the PlatformSettings enum.
-const VALID_KEYS = [
-  'platform_general',
-  'moderation_rules',
-  'payment_config',
-  'notification_settings',
-  'email_templates',
-  'feature_flags',
-];
+const refuse = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
 
-// Sensible defaults returned when a key has never been written.
-const DEFAULTS = {
-  payment_config: {
-    platform_fee_rate: PLATFORM_FEE_RATE,
-    donation_fee_rate: DONATION_FEE_RATE,
-    share_reload_fee_rate: SHARE_RELOAD_FEE_RATE,
-    withdrawal_fee_rate: WITHDRAWAL_FEE_RATE,
-    min_withdrawal_cents: 1000,
-  },
-  moderation_rules: {
-    campaign_report_flag_threshold: 3,
-    comment_report_hide_threshold: 5,
-    auto_flag_high_risk_score: 75,
-  },
-  feature_flags: {},
-  platform_general: {},
-  notification_settings: {},
-  email_templates: {},
+const SOCIAL = ['facebook', 'instagram', 'x', 'linkedin', 'tiktok', 'youtube'];
+const webAddress = (text) => {
+  try {
+    const url = new URL(String(text || '').trim());
+    if (['https:', 'http:'].includes(url.protocol) && url.hostname.includes('.')) return url.href.slice(0, 300);
+  } catch {
+    // Not an address. Refused below.
+  }
+  throw refuse(400, 'INVALID_LINK', `“${String(text || '').slice(0, 60)}” isn’t a full web address. It should start with https://`);
 };
 
-class ConfigService {
-  static async getAll() {
-    const docs = await PlatformSettings.getAllSettings();
-    const byKey = docs.reduce((acc, d) => {
-      acc[d.key] = d.value;
-      return acc;
-    }, {});
-    // Merge defaults so the client always gets every key.
-    const result = {};
-    for (const key of VALID_KEYS) {
-      result[key] = byKey[key] !== undefined ? byKey[key] : DEFAULTS[key] || {};
+/** Each setting with its own check, so nothing broken can be saved. */
+const CHECK = {
+  moderation_rules: (value) => {
+    const rules = {};
+    for (const key of Object.keys(MODERATION_DEFAULTS)) {
+      const n = Number(value[key] ?? MODERATION_DEFAULTS[key]);
+      if (!Number.isInteger(n) || n < 1 || n > 100) throw refuse(400, 'INVALID_VALUE', 'Use whole numbers from 1 to 100');
+      rules[key] = n;
     }
-    return result;
+    if (rules.comment_report_hide_threshold < rules.comment_report_flag_threshold) {
+      throw refuse(400, 'INVALID_VALUE', 'Hiding a comment can’t take fewer reports than flagging it');
+    }
+    return rules;
+  },
+  external_links: (value) => ({
+    social: (Array.isArray(value.social) ? value.social : []).slice(0, 10).map(({ platform, url }) => {
+      if (!SOCIAL.includes(platform)) throw refuse(400, 'INVALID_VALUE', 'Choose a social site from the list');
+      return { platform, url: webAddress(url) };
+    }),
+    programs: (Array.isArray(value.programs) ? value.programs : []).slice(0, 10).map(({ label, url, kind }) => {
+      if (!String(label || '').trim()) throw refuse(400, 'INVALID_VALUE', 'Give each program a name');
+      return { label: String(label).trim().slice(0, 60), url: webAddress(url), kind: kind || 'other' };
+    }),
+  }),
+};
+const VALID_KEYS = Object.keys(CHECK);
+
+class ConfigService {
+  /** Everyone who can sign in. */
+  static AUDIENCE = { deleted_at: null, blocked: { $ne: true } };
+
+  static async getAll() {
+    const [rules, links] = await Promise.all([this.getByKey('moderation_rules'), this.getByKey('external_links')]);
+    return {
+      moderation_rules: rules,
+      external_links: links,
+      fees: { donation: DONATION_FEE_RATE, share_budget: SHARE_RELOAD_FEE_RATE, withdrawal: WITHDRAWAL_FEE_RATE },
+    };
   }
 
   static async getByKey(key) {
     this._assertKey(key);
-    const doc = await PlatformSettings.getByKey(key);
-    return doc ? doc.value : DEFAULTS[key] || {};
+    if (key === 'moderation_rules') return moderationRules();
+    const { social = [], programs = [] } = (await PlatformSettings.getByKey(key))?.value || {};
+    return { social, programs };
   }
 
   static async updateByKey(key, value, { adminId, req } = {}) {
     this._assertKey(key);
-    if (value === undefined || value === null || typeof value !== 'object') {
-      const err = new Error('Setting value must be an object');
-      err.statusCode = 400;
-      err.code = 'INVALID_VALUE';
-      throw err;
-    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw refuse(400, 'INVALID_VALUE', 'There’s nothing to save');
+    const next = CHECK[key](value);
 
     const existing = await PlatformSettings.getByKey(key);
-    const updated = await PlatformSettings.updateByKey(key, value, adminId);
-
-    // Feature flags are cached on hot paths; drop that cache so an admin's
-    // change takes effect immediately rather than up to a TTL later.
-    if (key === 'feature_flags') {
-      FeatureFlagService.invalidate();
-    }
+    const updated = await PlatformSettings.updateByKey(key, next, adminId);
 
     await AuditService.record({
       adminId,
       action: 'config.updated',
       entityType: 'Settings',
       entityId: updated._id,
-      description: `Platform setting "${key}" updated`,
-      changes: { before: existing?.value, after: value },
+      description: { moderation_rules: 'Changed the rules for reports', external_links: 'Changed the footer links' }[key],
+      changes: { before: existing?.value, after: next },
       metadata: { key },
       req,
     });
@@ -118,38 +112,88 @@ class ConfigService {
     return { broadcasts, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) || 1 } };
   }
 
-  static async createBroadcast({ title, message, type, priority, targetSegments, scheduledFor, adminId, req }) {
-    if (!title || !message) {
-      const err = new Error('Title and message are required');
-      err.statusCode = 400;
-      err.code = 'MISSING_FIELDS';
-      throw err;
+  static countAudience() {
+    return User.countDocuments(this.AUDIENCE);
+  }
+
+  /**
+   * Puts a notice in every member's list, straight away.
+   * @param {number} confirmCount how many people the sender was told would get it
+   */
+  static async createBroadcast({ title, message, confirmCount, adminId, req }) {
+    const heading = String(title || '').trim();
+    const words = String(message || '').trim();
+    if (!heading || !words) throw refuse(400, 'MISSING_FIELDS', 'Write a title and a message');
+    if (heading.length > 150 || words.length > 2000) throw refuse(400, 'TOO_LONG', 'Keep the title under 150 letters and the message under 2,000');
+
+    const people = await this.countAudience();
+    if (Number(confirmCount) !== people) {
+      throw refuse(409, 'COUNT_CHANGED', `This now goes to ${people} ${people === 1 ? 'person' : 'people'}. Check it and send it again`);
     }
-    const broadcast = await BroadcastNotification.create({
-      title,
-      message,
-      type: type || 'announcement',
-      priority: priority || 'normal',
-      target_segments: Array.isArray(targetSegments) ? targetSegments : undefined,
-      scheduled_for: scheduledFor ? new Date(scheduledFor) : undefined,
-      status: scheduledFor ? 'scheduled' : 'draft',
-      created_by: adminId,
+    const justSent = await BroadcastNotification.exists({
+      title: heading,
+      message: words,
+      status: { $in: ['scheduled', 'sent'] },
+      created_at: { $gte: new Date(Date.now() - 60 * 60 * 1000) },
     });
+    if (justSent) throw refuse(409, 'ALREADY_SENT', 'You sent exactly this less than an hour ago');
+
+    const broadcast = await BroadcastNotification.create({
+      title: heading,
+      message: words,
+      status: 'scheduled',
+      created_by: adminId,
+      execution: { total_recipients: people, started_at: new Date() },
+    });
+
+    let sent = 0;
+    let trouble = null;
+    try {
+      let batch = [];
+      const deliver = async () => {
+        const notices = await Notification.insertMany(
+          batch.map((user) => ({ user_id: user._id, type: 'system_alert', title: heading, message: words, data: { custom_data: { broadcast_id: broadcast._id } } })),
+          { ordered: false }
+        );
+        for (const notification of notices) {
+          NotificationDispatcher.pushRealtime(notification.user_id, { notification, type: 'system_alert', title: heading, message: words, icon_emoji: notification.icon_emoji, color: notification.color, action_url: null, data: notification.data });
+        }
+        sent += notices.length;
+        batch = [];
+      };
+      for await (const user of User.find(this.AUDIENCE).select('_id').lean().cursor()) {
+        batch.push(user);
+        if (batch.length === 500) await deliver();
+      }
+      if (batch.length) await deliver();
+    } catch (error) {
+      trouble = error;
+    }
+
+    broadcast.status = !trouble ? 'sent' : sent ? 'partially_sent' : 'failed';
+    broadcast.sent_at = new Date();
+    broadcast.execution.successful_sends = sent;
+    broadcast.execution.failed_sends = Math.max(0, people - sent);
+    broadcast.execution.completed_at = new Date();
+    if (trouble) broadcast.execution.error_message = trouble.message;
+    await broadcast.save();
 
     await AuditService.record({
       adminId,
-      action: 'broadcast.created',
+      action: 'broadcast.sent',
       entityType: 'Content',
       entityId: broadcast._id,
-      description: `Broadcast created: ${title}`,
+      description: `Sent “${heading}” to ${sent} ${sent === 1 ? 'member' : 'members'}`,
+      status: trouble ? 'failed' : 'success',
       req,
     });
+    if (trouble) throw refuse(500, 'NOT_ALL_SENT', sent ? `Only ${sent} of ${people} people got it. Don’t send it again: ask whoever runs your server to look` : 'It wasn’t sent to anyone. Try again');
     return broadcast.toObject();
   }
 
   static _assertKey(key) {
     if (!VALID_KEYS.includes(key)) {
-      const err = new Error(`Invalid settings key. Must be one of: ${VALID_KEYS.join(', ')}`);
+      const err = new Error('There’s no setting by that name');
       err.statusCode = 400;
       err.code = 'INVALID_SETTINGS_KEY';
       throw err;

@@ -182,38 +182,6 @@ router.delete(
 // ERROR HANDLING MIDDLEWARE
 // ============================================================================
 
-router.use((error, req, res, next) => {
-  console.error('Share Route Error:', error);
-  
-  if (error.name === 'ValidationError') {
-    return res.status(400).json({
-      success: false,
-      error: 'VALIDATION_FAILED',
-      message: error.message
-    });
-  }
-  
-  if (error.statusCode === 404) {
-    return res.status(404).json({
-      success: false,
-      error: 'NOT_FOUND',
-      message: error.message
-    });
-  }
-
-  if (error.statusCode === 403) {
-    return res.status(403).json({
-      success: false,
-      error: 'FORBIDDEN',
-      message: error.message
-    });
-  }
-  
-  res.status(500).json({
-    success: false,
-    error: 'INTERNAL_ERROR',
-    message: 'An internal server error occurred'
-  });
-});
+// Errors go to the shared handler in app.js, which answers with the right status.
 
 module.exports = router;

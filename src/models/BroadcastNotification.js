@@ -148,7 +148,6 @@ const BroadcastNotificationSchema = new mongoose.Schema(
     created_at: {
       type: Date,
       default: Date.now,
-      index: true,
     },
   },
   {

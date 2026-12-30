@@ -9,7 +9,7 @@
 
 const express = require('express');
 const controller = require('../controllers/VolunteerOpportunityController');
-const { authMiddleware } = require('../middleware/authMiddleware');
+const { authMiddleware, optionalAuthMiddleware } = require('../middleware/authMiddleware');
 
 const router = express.Router();
 
@@ -40,6 +40,6 @@ router.post('/applications/:applicationId/complete', authMiddleware, controller.
 router.post('/:opportunityId/apply', authMiddleware, controller.apply);
 
 // ── Public detail (keep LAST) ──────────────────────────────────
-router.get('/:opportunityId', controller.getById);
+router.get('/:opportunityId', optionalAuthMiddleware, controller.getById);
 
 module.exports = router;

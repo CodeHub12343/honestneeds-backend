@@ -12,6 +12,7 @@
 const Campaign = require('../models/Campaign');
 const feeEngine = require('../utils/feeEngine');
 const CampaignProgress = require('../models/CampaignProgress');
+const Transaction = require('../models/Transaction');
 const winstonLogger = require('../utils/winstonLogger');
 
 class AnalyticsService {

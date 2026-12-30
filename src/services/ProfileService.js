@@ -18,6 +18,7 @@ const Campaign = require('../models/Campaign');
 const { getLevelProgress } = require('../config/gamification');
 const { normalizeInterests } = require('../config/causes');
 const GamificationService = require('./GamificationService');
+const { validateDisplayName } = require('../utils/validation');
 const winstonLogger = require('../utils/winstonLogger');
 
 class ProfileError extends Error {
@@ -53,6 +54,14 @@ class ProfileService {
       if (body[field] !== undefined) {
         user[field] = typeof body[field] === 'string' ? body[field].trim() : body[field];
       }
+    }
+
+    // The name on their posts, comments and campaigns
+    if (body.display_name !== undefined) {
+      const name = String(body.display_name || '').trim();
+      const check = validateDisplayName(name);
+      if (!check.isValid) throw new ProfileError(check.errors[0], 400, 'INVALID_DISPLAY_NAME');
+      user.display_name = name;
     }
 
     // Username (validated + uniqueness checked)
@@ -351,10 +360,11 @@ class ProfileService {
       id: user._id,
       username: user.username,
       display_name: user.display_name,
-      full_name: user.full_name,
+      // Their full name and staff roles are theirs to share, not ours
+      ...(isOwner && { full_name: user.full_name }),
       avatar_url: user.avatar_url,
       bio: user.bio,
-      role: user.role,
+      role: isOwner ? user.role : user.role === 'creator' ? 'creator' : 'user',
       verification_badges: user.verification_badges,
       identity_tier: user.identity_tier,
       trust_score: user.trust_score,

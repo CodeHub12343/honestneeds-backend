@@ -40,8 +40,6 @@
  */
 
 const EventEmitter = require('events');
-const User = require('../models/User');
-const Video = require('../models/Video');
 const VideoReward = require('../models/VideoReward');
 const PromoWallet = require('../models/PromoWallet');
 const PromoWalletLedger = require('../models/PromoWalletLedger');
@@ -78,8 +76,31 @@ function dayStart(d = new Date()) {
   return copy;
 }
 
+/** Every reason a claim can be refused, in words for the person sharing. */
+const REFUSED = {
+  FEATURE_DISABLED: 'Credit for sharing videos isn’t running right now.',
+  USER_NOT_FOUND: 'Log in again, then try once more.',
+  VIDEO_NOT_FOUND: 'This video isn’t here any more.',
+  VIDEO_NOT_PUBLISHED: 'This video isn’t live, so sharing it can’t earn credit.',
+  FRAUD_FLAG: 'Your account can’t earn credit right now. Contact support to find out why.',
+  IDENTITY_NOT_VERIFIED: 'Confirm your ID first, then you can earn credit for sharing.',
+  PLATFORM_MISMATCH: 'You can only earn credit on your main social account. You can change it in Settings, under Connected accounts.',
+  COOLDOWN_ACTIVE: 'You’ve already asked for credit for this video today. Try a different one.',
+  USER_DAILY_CAP: 'You’ve reached today’s limit. Try again tomorrow.',
+  PLATFORM_DAILY_CAP: 'All of today’s credit has been claimed. Try again tomorrow.',
+  INSUFFICIENT_PROMO_FUNDS: 'All of the credit has been claimed for now.',
+};
+
 class VideoRewardService {
   static events = events;
+
+  /** Is there credit to earn at the moment? */
+  static async offer() {
+    const amount = cfg().amountCents;
+    if (!(await FeatureFlagService.isEnabled('video_promo_rewards'))) return { open: false, amount_cents: amount };
+    const wallet = await PromoWallet.singleton();
+    return { open: (wallet.balance_cents || 0) - (wallet.reserved_cents || 0) >= amount, amount_cents: amount };
+  }
 
   static getRewardAmountCents() {
     return cfg().amountCents;
@@ -201,8 +222,8 @@ class VideoRewardService {
       platform,
     });
     if (!verdict.eligible) {
-      const err = new Error(`Not eligible: ${verdict.reason}`);
-      err.statusCode = verdict.reason === 'FEATURE_DISABLED' ? 503 : 400;
+      const err = new Error(REFUSED[verdict.reason] || 'This share can’t earn credit.');
+      err.statusCode = 400;
       err.code = verdict.reason;
       err.detail = verdict.detail;
       throw err;
@@ -248,7 +269,7 @@ class VideoRewardService {
         reward_id: String(reward._id),
       });
       reward.verification_status = 'rejected';
-      reward.rejection_reason = 'reserve_failed';
+      reward.rejection_reason = 'All of the credit has been claimed for now.';
       reward.rejected_at = new Date();
       await reward.save();
       events.emit('video_reward:rejected', { reward });

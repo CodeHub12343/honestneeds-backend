@@ -51,7 +51,7 @@ const paymentMethodSchema = z.object({
     })
   ),
   // Banking fields
-  account_number: emptyToUndefined.pipe(z.string().min(5).max(50)).optional(),
+  account_number: emptyToUndefined.pipe(z.string().min(4).max(50)).optional(),
   routing_number: emptyToUndefined.pipe(z.string().max(100)).optional(),
   account_holder: emptyToUndefined.pipe(z.string().min(2).max(100)).optional(),
   
@@ -61,6 +61,7 @@ const paymentMethodSchema = z.object({
   phone: emptyToUndefined.pipe(z.string().max(20)).optional(),
   cashtag: emptyToUndefined.pipe(z.string().min(1).max(50)).optional(),
   wallet_address: emptyToUndefined.pipe(z.string().min(1).max(200)).optional(),
+  crypto_type: emptyToUndefined.pipe(z.string().max(30)).optional(),
   details: emptyToUndefined.pipe(z.string().min(1).max(500)).optional(),
   
   is_primary: z.boolean().default(false),
@@ -192,6 +193,14 @@ const needTypeEnum = [
   'other',
 ];
 
+/** Forms send numbers as text. */
+const durationSchema = z.coerce
+  .number()
+  .int()
+  .min(7, 'Choose between 7 and 365 days')
+  .max(365, 'Choose between 7 and 365 days')
+  .optional();
+
 /**
  * Schema for creating a new campaign
  * Used when user submits creation form
@@ -225,7 +234,7 @@ const campaignCreationSchema = z.object({
   payment_methods: z
     .array(paymentMethodSchema)
     .min(1, 'At least one payment method is required')
-    .max(5, 'Maximum 5 payment methods allowed'),
+    .max(6, 'Choose up to 6 ways to be paid'),
 
   tags: z
     .array(z.string().max(50))
@@ -235,10 +244,13 @@ const campaignCreationSchema = z.object({
   category: z.string().max(100).optional(),
 
   image_url: z.string().max(500).optional(),
+  image_public_id: z.string().max(300).optional(),
 
   start_date: z.coerce.date().optional(),
 
   end_date: z.coerce.date().optional(),
+
+  duration_days: durationSchema,
 
   language: z.string().max(10).default('en'),
 
@@ -312,7 +324,7 @@ const campaignUpdateSchema = z.object({
   payment_methods: z
     .array(paymentMethodSchema)
     .min(1, 'At least one payment method is required')
-    .max(5, 'Maximum 5 payment methods allowed')
+    .max(6, 'Choose up to 6 ways to be paid')
     .optional(),
 
   tags: z
@@ -322,7 +334,12 @@ const campaignUpdateSchema = z.object({
 
   category: z.string().max(100).optional(),
 
+  need_type: z.enum(needTypeEnum).optional(),
+
+  duration_days: durationSchema,
+
   image_url: z.string().url().optional(),
+  image_public_id: z.string().max(300).optional(),
 });
 
 /**

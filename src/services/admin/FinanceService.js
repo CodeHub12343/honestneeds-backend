@@ -17,6 +17,10 @@ const SettlementLedger = require('../../models/SettlementLedger');
 const Withdrawal = require('../../models/Withdrawal');
 const Payout = require('../../models/Payout');
 const AuditService = require('./AuditService');
+const TransactionService = require('../TransactionService');
+const NotificationDispatcher = require('../NotificationDispatcher');
+const Campaign = require('../../models/Campaign');
+const { dateRange } = require('../../utils/dateRange');
 
 const VERIFIED = ['verified', 'approved'];
 
@@ -30,12 +34,10 @@ class FinanceService {
    * @param {Object} opts { startDate, endDate }
    */
   static async getOverview({ startDate, endDate } = {}) {
-    const dateMatch = {};
-    if (startDate) dateMatch.$gte = new Date(startDate);
-    if (endDate) dateMatch.$lte = new Date(endDate);
-    const hasRange = Object.keys(dateMatch).length > 0;
+    const dateMatch = dateRange(startDate, endDate);
+    const hasRange = !!dateMatch;
 
-    const txMatch = { status: { $in: VERIFIED } };
+    const txMatch = { transaction_type: 'donation', status: { $in: VERIFIED } };
     if (hasRange) txMatch.created_at = dateMatch;
 
     const [volume, refunds, pendingHold, feeStatus, withdrawals, payouts, settlements] =
@@ -53,7 +55,7 @@ class FinanceService {
           },
         ]),
         Transaction.aggregate([
-          { $match: { status: 'refunded', ...(hasRange ? { refunded_at: dateMatch } : {}) } },
+          { $match: { transaction_type: 'donation', status: 'refunded', ...(hasRange ? { refunded_at: dateMatch } : {}) } },
           { $group: { _id: null, amount_cents: { $sum: '$amount_cents' }, count: { $sum: 1 } } },
         ]),
         Transaction.aggregate([
@@ -123,15 +125,12 @@ class FinanceService {
    */
   static async listTransactions({ status, campaignId, supporterId, startDate, endDate, page = 1, limit = 25 }) {
     const skip = (page - 1) * limit;
-    const filter = {};
+    const filter = { transaction_type: 'donation' };
     if (status) filter.status = status;
     if (campaignId) filter.campaign_id = campaignId;
     if (supporterId) filter.supporter_id = supporterId;
-    if (startDate || endDate) {
-      filter.created_at = {};
-      if (startDate) filter.created_at.$gte = new Date(startDate);
-      if (endDate) filter.created_at.$lte = new Date(endDate);
-    }
+    const when = dateRange(startDate, endDate);
+    if (when) filter.created_at = when;
 
     const [transactions, total] = await Promise.all([
       Transaction.find(filter)
@@ -151,36 +150,47 @@ class FinanceService {
    * Refund a transaction (admin action).
    */
   static async refundTransaction(transactionId, { adminId, reason, req } = {}) {
-    const tx = await Transaction.findById(transactionId);
-    if (!tx) {
-      const err = new Error('Transaction not found');
-      err.statusCode = 404;
-      err.code = 'TRANSACTION_NOT_FOUND';
-      throw err;
+    // The same steps as when the owner gives a gift back: the campaign's totals,
+    // any reward the gift earned and the fee all come off together.
+    let tx;
+    try {
+      tx = await TransactionService.refundDonation(transactionId, adminId, reason);
+    } catch (error) {
+      const code = String(error.message).split(':')[0];
+      const known = {
+        TRANSACTION_NOT_FOUND: [404, 'We couldn’t find that donation'],
+        INVALID_TYPE: [400, 'That isn’t a donation'],
+        ALREADY_DECIDED: [409, 'This donation has already been refunded or turned down'],
+        CAMPAIGN_DELETED: [409, 'Its campaign has gone, so it can’t be refunded here'],
+        UNAUTHORIZED: [403, 'Your staff role doesn’t include refunds'],
+      }[code];
+      if (!known) throw error;
+      throw Object.assign(new Error(known[1]), { statusCode: known[0], code });
     }
-    if (tx.status === 'refunded') {
-      const err = new Error('Transaction already refunded');
-      err.statusCode = 409;
-      err.code = 'ALREADY_REFUNDED';
-      throw err;
-    }
-    const before = { status: tx.status };
-    tx.refund(adminId, reason || 'Admin refund');
-    await tx.save();
 
-    // Mark any matching fee ledger entry as refunded too.
-    await FeeTransaction.updateOne(
-      { transaction_id: tx._id },
-      { $set: { status: 'refunded', refunded_at: new Date(), refunded_by: adminId, refund_reason: reason } }
-    );
+    // The money went straight to the owner, so only they can send it back.
+    const campaign = await Campaign.findById(tx.campaign_id).select('title creator_id').lean();
+    if (campaign) {
+      await NotificationDispatcher.notify({
+        userId: campaign.creator_id,
+        type: 'admin_message',
+        data: {
+          campaign_id: campaign._id,
+          campaign_title: campaign.title,
+          title: `Please return a $${(tx.amount_cents / 100).toFixed(2)} donation`,
+          message: `Our team marked this donation to “${campaign.title}” as refunded.${reason ? ` Reason: ${String(reason).trim().replace(/[.!?]*$/, '')}.` : ''} If the money reached you, please send it back.`,
+          action_url: `/campaigns/${campaign._id}/donations`,
+        },
+      });
+    }
 
     await AuditService.record({
       adminId,
       action: 'transaction.refunded',
       entityType: 'Transaction',
       entityId: tx._id,
-      description: `Transaction refunded: ${reason || 'n/a'}`,
-      changes: { before, after: { status: tx.status } },
+      description: `Donation refunded: ${reason || 'no reason given'}`,
+      changes: { after: { status: tx.status } },
       metadata: { reason, amount_cents: tx.amount_cents },
       req,
     });
@@ -194,12 +204,11 @@ class FinanceService {
    * @param {Object} opts { startDate, endDate, groupBy: 'day'|'month' }
    */
   static async getPeriodReport({ startDate, endDate, groupBy = 'day' } = {}) {
-    const start = startDate ? new Date(startDate) : new Date(Date.now() - 30 * 86400000);
-    const end = endDate ? new Date(endDate) : new Date();
+    const { $gte: start = new Date(Date.now() - 30 * 86400000), $lte: end = new Date() } = dateRange(startDate, endDate) || {};
     const format = groupBy === 'month' ? '%Y-%m' : '%Y-%m-%d';
 
     const rows = await Transaction.aggregate([
-      { $match: { status: { $in: VERIFIED }, created_at: { $gte: start, $lte: end } } },
+      { $match: { transaction_type: 'donation', status: { $in: VERIFIED }, created_at: { $gte: start, $lte: end } } },
       {
         $group: {
           _id: { $dateToString: { format, date: '$created_at' } },
@@ -250,12 +259,10 @@ class FinanceService {
    * @param {Object} opts { startDate, endDate }
    */
   static async reconcile({ startDate, endDate } = {}) {
-    const range = {};
-    if (startDate) range.$gte = new Date(startDate);
-    if (endDate) range.$lte = new Date(endDate);
-    const hasRange = Object.keys(range).length > 0;
+    const range = dateRange(startDate, endDate);
+    const hasRange = !!range;
 
-    const txMatch = { status: { $in: VERIFIED } };
+    const txMatch = { transaction_type: 'donation', status: { $in: VERIFIED } };
     if (hasRange) txMatch.created_at = range;
 
     const [txAgg, feeAgg, missingLedger, orphanLedger] = await Promise.all([
@@ -267,9 +274,9 @@ class FinanceService {
         { $match: { status: { $ne: 'refunded' }, ...(hasRange ? { created_at: range } : {}) } },
         { $group: { _id: null, fees_cents: { $sum: '$platform_fee_cents' }, count: { $sum: 1 } } },
       ]),
-      // Verified transactions with no corresponding fee ledger entry.
+      // Donations that carried a fee but have no entry for it. Most carry none.
       Transaction.aggregate([
-        { $match: txMatch },
+        { $match: { ...txMatch, platform_fee_cents: { $gt: 0 } } },
         {
           $lookup: {
             from: 'feetransactions',

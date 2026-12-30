@@ -76,7 +76,6 @@ const walletSchema = new mongoose.Schema(
 );
 
 // Index for quick lookups
-walletSchema.index({ user_id: 1 });
 
 // Pre-save middleware to validate balance consistency
 walletSchema.pre('save', function (next) {

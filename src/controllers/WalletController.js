@@ -9,6 +9,8 @@ const Transaction = require('../models/Transaction');
 const User = require('../models/User');
 const Withdrawal = require('../models/Withdrawal');
 const PaymentMethod = require('../models/PaymentMethod');
+const ShareWithdrawal = require('../models/ShareWithdrawal');
+const ShareService = require('../services/ShareService');
 const { logger } = require('../utils/logger');
 
 class WalletController {
@@ -19,25 +21,18 @@ class WalletController {
   static async getBalance(req, res) {
     try {
       const userId = req.user.id;
-
-      const wallet = await Wallet.findOne({ user_id: userId });
-      if (!wallet) {
-        return res.status(404).json({
-          success: false,
-          error: 'Wallet not found',
-          code: 'WALLET_NOT_FOUND'
-        });
-      }
+      // Earnings live in the share ledger, the same figures "Ask to be paid" uses.
+      const ledger = await ShareService.getEarningsLedger(userId);
 
       res.json({
         success: true,
         balance: {
-          balance_cents: wallet.balance_cents,
-          available_cents: wallet.available_cents,
-          pending_cents: wallet.pending_cents,
-          reserved_cents: wallet.reserved_cents,
-          total_earned_cents: wallet.total_earned_cents,
-          total_withdrawn_cents: wallet.total_withdrawn_cents,
+          balance_cents: ledger.available_cents || 0,
+          available_cents: ledger.available_cents || 0,
+          pending_cents: ledger.pending_cents || 0,
+          reserved_cents: ledger.reserved_cents || 0,
+          total_earned_cents: ledger.total_earned_cents || 0,
+          total_withdrawn_cents: ledger.withdrawn_cents || 0,
           currency: 'USD'
         }
       });
@@ -71,7 +66,7 @@ class WalletController {
 
       // Get transaction counts
       const transactionStats = await Transaction.aggregate([
-        { $match: { user_id: require('mongoose').Types.ObjectId(userId) } },
+        { $match: { user_id: new (require('mongoose').Types.ObjectId)(userId) } },
         {
           $group: {
             _id: null,
@@ -93,7 +88,7 @@ class WalletController {
 
       // Get withdrawal stats
       const withdrawalStats = await Withdrawal.aggregate([
-        { $match: { user_id: require('mongoose').Types.ObjectId(userId) } },
+        { $match: { user_id: new (require('mongoose').Types.ObjectId)(userId) } },
         {
           $group: {
             _id: null,
@@ -131,7 +126,7 @@ class WalletController {
           conversion_rate: wallet.conversion_rate || 0,
           pending_withdrawal_amount: withdrawals.pending_amount,
           withdrawal_count: withdrawals.withdrawal_count,
-          account_health: this._calculateAccountHealth(wallet)
+          account_health: WalletController._calculateAccountHealth(wallet)
         }
       });
     } catch (error) {
@@ -151,40 +146,54 @@ class WalletController {
   static async getTransactionHistory(req, res) {
     try {
       const userId = req.user.id;
-      const page = parseInt(req.query.page) || 1;
-      const limit = parseInt(req.query.limit) || 20;
-      const skip = (page - 1) * limit;
+      const page = Math.max(1, parseInt(req.query.page) || 1);
+      const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
       const type = req.query.type || 'all';
 
-      const query = { user_id: userId };
-      if (type !== 'all') {
-        query.type = type;
-      }
+      const [rewards, claims] = await Promise.all([
+        type === 'all' || type === 'reward'
+          ? Transaction.find({ supporter_id: userId, transaction_type: { $in: ['share_reward', 'referral_reward'] } })
+              .select('amount_cents status campaign_id created_at')
+              .populate('campaign_id', 'title')
+              .lean()
+          : [],
+        type === 'all' || type === 'withdrawal'
+          ? ShareWithdrawal.find({ user_id: userId })
+              .select('campaign_withdrawals')
+              .populate('campaign_withdrawals.campaign_id', 'title')
+              .lean()
+          : [],
+      ]);
 
-      const transactions = await Transaction.find(query)
-        .sort({ created_at: -1 })
-        .skip(skip)
-        .limit(limit);
-
-      const total = await Transaction.countDocuments(query);
+      const rows = [
+        ...rewards.map((r) => ({
+          id: String(r._id),
+          type: 'reward',
+          amount: r.amount_cents / 100,
+          description: r.campaign_id?.title || 'Reward for sharing',
+          status: ['rejected', 'failed', 'refunded', 'cancelled'].includes(r.status) ? 'failed' : 'completed',
+          reference: `campaign:${r.campaign_id?._id || ''}`,
+          created_at: r.created_at,
+        })),
+        ...claims.flatMap((c) =>
+          (c.campaign_withdrawals || [])
+            .filter((slice) => slice.status === 'paid')
+            .map((slice) => ({
+              id: `${c._id}-${slice._id}`,
+              type: 'withdrawal',
+              amount: slice.amount_cents / 100,
+              description: slice.campaign_id?.title || 'Paid to you',
+              status: 'completed',
+              reference: `campaign:${slice.campaign_id?._id || ''}`,
+              created_at: slice.paid_at,
+            }))
+        ),
+      ].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 
       res.json({
         success: true,
-        transactions: transactions.map((t) => ({
-          id: t._id,
-          type: t.type,
-          amount: t.amount_cents / 100,
-          description: t.description,
-          status: t.status,
-          reference: t.reference_type + ':' + t.reference_id,
-          created_at: t.created_at
-        })),
-        pagination: {
-          page,
-          limit,
-          total,
-          pages: Math.ceil(total / limit)
-        }
+        transactions: rows.slice((page - 1) * limit, page * limit),
+        pagination: { page, limit, total: rows.length, pages: Math.ceil(rows.length / limit) }
       });
     } catch (error) {
       logger.error('Get transaction history error:', error);
@@ -205,9 +214,9 @@ class WalletController {
       const userId = req.user.id;
       const period = req.query.period || 'all';
 
-      const dateFilter = this._getDateFilter(period);
+      const dateFilter = WalletController._getDateFilter(period);
       const query = {
-        user_id: require('mongoose').Types.ObjectId(userId),
+        user_id: new (require('mongoose').Types.ObjectId)(userId),
         type: { $in: ['reward', 'commission', 'deposit'] },
         created_at: { $gte: dateFilter }
       };
@@ -265,7 +274,7 @@ class WalletController {
       const campaigns = await Transaction.aggregate([
         {
           $match: {
-            user_id: require('mongoose').Types.ObjectId(userId),
+            user_id: new (require('mongoose').Types.ObjectId)(userId),
             reference_type: 'campaign'
           }
         },
@@ -283,7 +292,7 @@ class WalletController {
       ]);
 
       const total = await Transaction.distinct('reference_id', {
-        user_id: require('mongoose').Types.ObjectId(userId),
+        user_id: new (require('mongoose').Types.ObjectId)(userId),
         reference_type: 'campaign'
       });
 
@@ -379,7 +388,7 @@ class WalletController {
       }
 
       // Get next payout date based on schedule
-      const nextPayoutDate = this._calculateNextPayoutDate(wallet.payout_schedule);
+      const nextPayoutDate = WalletController._calculateNextPayoutDate(wallet.payout_schedule);
 
       // Get last payout
       const lastPayout = await Withdrawal.findOne({ user_id: userId, status: 'completed' })
@@ -421,7 +430,7 @@ class WalletController {
       }
 
       // Calculate next 5 payout dates
-      const futurePayoutDates = this._calculateFuturePayoutDates(wallet.payout_schedule, 5);
+      const futurePayoutDates = WalletController._calculateFuturePayoutDates(wallet.payout_schedule, 5);
 
       res.json({
         success: true,
@@ -515,7 +524,7 @@ class WalletController {
         { new: true }
       );
 
-      const nextPayoutDate = this._calculateNextPayoutDate(schedule_type);
+      const nextPayoutDate = WalletController._calculateNextPayoutDate(schedule_type);
 
       res.json({
         success: true,
@@ -579,7 +588,7 @@ class WalletController {
         success: true,
         payout_request: {
           amount: withdrawAmount / 100,
-          estimated_arrival: this._estimatePayoutArrival(),
+          estimated_arrival: WalletController._estimatePayoutArrival(),
           status: 'pending_payment_method_selection'
         }
       });
@@ -683,7 +692,7 @@ class WalletController {
         created_at: { $gte: dateFilter }
       }).sort({ created_at: 1 });
 
-      const trends = this._aggregateTransactionTrends(transactions);
+      const trends = WalletController._aggregateTransactionTrends(transactions);
 
       res.json({
         success: true,
@@ -709,7 +718,7 @@ class WalletController {
       const breakdown = await Transaction.aggregate([
         {
           $match: {
-            user_id: require('mongoose').Types.ObjectId(userId),
+            user_id: new (require('mongoose').Types.ObjectId)(userId),
             type: { $in: ['reward', 'commission'] }
           }
         },
@@ -881,7 +890,7 @@ class WalletController {
     let currentDate = new Date();
 
     for (let i = 0; i < count; i++) {
-      dates.push(this._calculateNextPayoutDate(schedule));
+      dates.push(WalletController._calculateNextPayoutDate(schedule));
       currentDate = dates[dates.length - 1];
     }
 

@@ -25,6 +25,10 @@ router.use((req, res, next) => {
   next();
 });
 
+router.param('commentId', (req, res, next, id) =>
+  /^[0-9a-f]{24}$/i.test(id) ? next() : res.status(404).json({ success: false, message: 'Comment not found' })
+);
+
 router.post('/', authMiddleware, CampaignCommentController.create);
 router.get('/', optionalAuthMiddleware, CampaignCommentController.list);
 router.get('/:commentId/replies', optionalAuthMiddleware, CampaignCommentController.listReplies);

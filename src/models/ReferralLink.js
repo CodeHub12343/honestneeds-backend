@@ -25,6 +25,7 @@
  * @property {Date} updated_at
  */
 
+const { hideAddress } = require('../utils/visitor');
 const mongoose = require('mongoose');
 
 const referralLinkSchema = new mongoose.Schema(
@@ -89,7 +90,7 @@ const referralLinkSchema = new mongoose.Schema(
           type: Date,
           default: Date.now,
         },
-        ip_address: String,
+        ip_address: { type: String, set: hideAddress },
         device: {
           type: String,
           enum: ['mobile', 'desktop', 'tablet', 'unknown'],
@@ -202,7 +203,6 @@ referralLinkSchema.pre('save', function (next) {
 // Indexes for common queries
 referralLinkSchema.index({ campaign_id: 1, created_at: -1 }); // Campaign's referral links
 referralLinkSchema.index({ created_by: 1, created_at: -1 }); // User's referral links
-referralLinkSchema.index({ token: 1 }); // Lookup by token
 referralLinkSchema.index({ conversion_count: -1, created_at: -1 }); // Top performing links
 referralLinkSchema.index({ status: 1, expires_at: 1 }); // Find active/expiring links
 

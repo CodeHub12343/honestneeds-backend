@@ -6,20 +6,18 @@
 
 const WebSocket = require('ws');
 const winstonLogger = require('../utils/winstonLogger');
-const { verifyToken } = require('../utils/jwt');
+const { checkSession, onSessionsChanged } = require('../utils/session');
 
 class WebSocketNotificationService {
   constructor() {
     this.clients = new Map(); // userId -> Set<WebSocket>
-    this.messageQueue = []; // Store messages for offline users
-    this.messageQueueLimit = 100; // Max messages per user
   }
 
   /**
    * Setup WebSocket server
    */
   setupServer(server) {
-    this.wss = new WebSocket.Server({ server, path: '/api/notifications' });
+    this.wss = new WebSocket.Server({ server, path: '/api/notifications', maxPayload: 4096 });
 
     this.wss.on('connection', (ws, req) => {
       this.handleConnection(ws, req);
@@ -31,7 +29,7 @@ class WebSocketNotificationService {
   /**
    * Handle new WebSocket connection
    */
-  handleConnection(ws, req) {
+  async handleConnection(ws, req) {
     try {
       // Authenticate the connection: the `token` query param must be a valid
       // JWT. The userId is derived from the verified token — never trusted
@@ -46,13 +44,19 @@ class WebSocketNotificationService {
       }
 
       let userId;
+      let decoded;
       try {
-        const decoded = verifyToken(token);
+        // Hold anything they send until we know who they are
+        ws.pause?.();
+        ({ decoded } = await checkSession(token));
         userId = decoded.userId;
+        ws.resume?.();
+        if (ws.readyState !== WebSocket.OPEN) return; // left while we checked
       } catch (authError) {
         winstonLogger.warn('❌ WebSocket connection rejected: invalid token', {
           error: authError.message,
         });
+        ws.resume?.(); // a paused connection never finishes closing
         ws.close(1008, 'Invalid or expired authentication token');
         return;
       }
@@ -75,11 +79,16 @@ class WebSocketNotificationService {
         clientConnectionsForUser: this.clients.get(userId).size,
       });
 
-      // Send queued messages
-      this.sendQueuedMessages(userId, ws);
+      // Nothing is replayed: anything missed is already in their messages and
+      // notifications, which the app reads again whenever it reconnects.
+      ws.token = token;
+      ws.endsAt = decoded.exp * 1000;
+      ws.lastSeen = Date.now();
+      this.keepTidy();
 
       // Setup message handler
       ws.on('message', (data) => {
+        ws.lastSeen = Date.now();
         try {
           const message = JSON.parse(data);
           this.handleMessage(userId, message, ws);
@@ -158,20 +167,7 @@ class WebSocketNotificationService {
       case 'typing':
         // Relay a transient typing indicator to the other participant.
         // userId is the authenticated sender (trusted); to_user_id is the recipient.
-        if (message.to_user_id && message.conversation_id) {
-          this.notifyUser(
-            message.to_user_id.toString(),
-            {
-              type: 'typing',
-              data: {
-                conversation_id: message.conversation_id,
-                user_id: userId,
-                is_typing: !!message.is_typing,
-              },
-            },
-            { queueIfOffline: false }
-          );
-        }
+        this.passTyping(userId, message, ws);
         break;
 
       default:
@@ -182,18 +178,72 @@ class WebSocketNotificationService {
     }
   }
 
+  /** Tell the other person in a conversation, and nobody else, that someone is writing. */
+  async passTyping(userId, message, ws) {
+    const id = String(message.conversation_id || '');
+    if (!id || id.length > 60) return;
+    try {
+      ws.talks = ws.talks || new Map();
+      let talk = ws.talks.get(id);
+      if (!talk || talk.until < Date.now()) {
+        const Conversation = require('../models/Conversation');
+        const found = await Conversation.findOne({ conversation_id: id, participants: userId })
+          .select('participants participant_state.has_blocked')
+          .lean();
+        const shut = !found || found.participant_state.some((s) => s.has_blocked);
+        talk = {
+          until: Date.now() + 60 * 1000,
+          to: shut ? null : String(found.participants.find((p) => String(p) !== String(userId)) || ''),
+        };
+        if (ws.talks.size > 50) ws.talks.clear();
+        ws.talks.set(id, talk);
+      }
+      if (talk.to) {
+        this.notifyUser(talk.to, { type: 'typing', data: { conversation_id: id, user_id: userId, is_typing: !!message.is_typing } });
+      }
+    } catch (error) {
+      winstonLogger.debug('Typing notice not passed on', { error: error.message });
+    }
+  }
+
+  isOnline(userId) {
+    return [...(this.clients.get(String(userId)) || [])].some((ws) => ws.readyState === WebSocket.OPEN);
+  }
+
+  /** After a logout, password change or suspension: close any connection that's no longer allowed. */
+  async recheck(userId) {
+    for (const ws of this.clients.get(String(userId)) || []) {
+      try {
+        await checkSession(ws.token);
+      } catch (error) {
+        if (error.sessionRefused) ws.close(1008, 'Logged out');
+      }
+    }
+  }
+
+  /** Every half minute, let go of connections that went silent or whose login ran out. */
+  keepTidy() {
+    if (this.tidying) return;
+    this.tidying = setInterval(() => {
+      const now = Date.now();
+      this.clients.forEach((all) =>
+        all.forEach((ws) => {
+          if (now - ws.lastSeen > 90 * 1000) ws.terminate();
+          else if (now > ws.endsAt) ws.close(1008, 'Login ran out');
+        })
+      );
+    }, 30 * 1000);
+    this.tidying.unref();
+  }
+
   /**
    * Send notification to specific user
    */
-  notifyUser(userId, message, options = {}) {
-    const { queueIfOffline = true } = options;
+  notifyUser(userId, message) {
     const userConnections = this.clients.get(userId);
 
     if (!userConnections || userConnections.size === 0) {
       // Queue message for when user comes online (skip for transient frames)
-      if (queueIfOffline) {
-        this.queueMessage(userId, message);
-      }
       return false;
     }
 
@@ -244,54 +294,6 @@ class WebSocketNotificationService {
       sentTo: sent,
       totalClients: this.clients.size,
     });
-  }
-
-  /**
-   * Queue message for offline user
-   */
-  queueMessage(userId, message) {
-    if (!this.messageQueue[userId]) {
-      this.messageQueue[userId] = [];
-    }
-
-    this.messageQueue[userId].push({
-      ...message,
-      timestamp: new Date().toISOString(),
-    });
-
-    // Limit queue size
-    if (this.messageQueue[userId].length > this.messageQueueLimit) {
-      this.messageQueue[userId].shift();
-    }
-
-    winstonLogger.debug('💾 Message queued for offline user', {
-      userId,
-      queueSize: this.messageQueue[userId].length,
-    });
-  }
-
-  /**
-   * Send queued messages to user
-   */
-  sendQueuedMessages(userId, ws) {
-    if (!this.messageQueue[userId] || this.messageQueue[userId].length === 0) {
-      return;
-    }
-
-    const messages = this.messageQueue[userId];
-    winstonLogger.info('📬 Sending queued messages to user', {
-      userId,
-      count: messages.length,
-    });
-
-    messages.forEach((message) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(message));
-      }
-    });
-
-    // Clear queue
-    delete this.messageQueue[userId];
   }
 
   /**
@@ -358,9 +360,11 @@ class WebSocketNotificationService {
       });
     });
     this.clients.clear();
-    this.messageQueue = [];
     winstonLogger.info('WebSocketNotificationService cleaned up');
   }
 }
 
-module.exports = new WebSocketNotificationService();
+const service = new WebSocketNotificationService();
+onSessionsChanged((userId) => service.recheck(userId));
+
+module.exports = service;

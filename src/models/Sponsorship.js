@@ -45,6 +45,9 @@ const SponsorshipSchema = new mongoose.Schema(
     paymentMethod: { type: String, required: true },
     paymentConfirmedBySponsor: { type: Boolean, default: false },
     paymentVerifiedByAdmin: { type: Boolean, default: false },
+    paidAt: { type: Date, default: null },
+    // Opens this sponsorship without an account. Only ever sent to the sponsor.
+    accessKey: { type: String, default: null, select: false },
     stripeSessionId: { type: String, default: null },
     stripePaymentIntentId: { type: String, default: null },
 

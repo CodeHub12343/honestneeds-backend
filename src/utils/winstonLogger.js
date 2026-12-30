@@ -2,6 +2,7 @@ const winston = require('winston');
 const DailyRotateFile = require('winston-daily-rotate-file');
 const path = require('path');
 const fs = require('fs');
+const { safeValue, shortenText } = require('./safeLog');
 
 // Ensure logs directory exists
 const logsDir = path.join(__dirname, '../../logs');
@@ -9,50 +10,13 @@ if (!fs.existsSync(logsDir)) {
   fs.mkdirSync(logsDir, { recursive: true });
 }
 
-/**
- * Log redaction (TASK-5.6). Any field whose key matches one of these patterns,
- * at any depth in a log record's meta, has its value replaced with the string
- * ***REDACTED***. Social tokens, cookies and Persona webhook signatures must
- * never appear in a log; the test in tests/integration/logRedaction.test.js
- * greps the combined log file to prove it.
- */
-const REDACT_KEY_PATTERN = /(^|_|-)(authorization|cookie|set-cookie|x-persona-signature|token|access_token|refresh_token|password|secret|apikey|api_key|client_secret)$/i;
-const REDACTED = '***REDACTED***';
-const SAFE_FIELDS = new Set([
-  'tokenExtracted',
-  'tokenLength',
-  'tokenSource',
-  'tokenPreview',
-  'hasAuthHeader',
-  'hasCookieToken',
-  'hasToken',
-]);
-
-function redactValue(value, keyHint) {
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-    if (keyHint && REDACT_KEY_PATTERN.test(keyHint) && !SAFE_FIELDS.has(keyHint)) {
-      return REDACTED;
-    }
-    return value;
-  }
-  if (Array.isArray(value)) return value.map((v) => redactValue(v, keyHint));
-  if (typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = (REDACT_KEY_PATTERN.test(k) && !SAFE_FIELDS.has(k))
-        ? (typeof v === 'object' && v !== null ? redactValue(v, k) : REDACTED)
-        : redactValue(v, k);
-    }
-    return out;
-  }
-  return value;
-}
-
+/** Secrets and personal details never reach a log; tests/integration/logRedaction.test.js proves it. */
 const redactFormatFactory = winston.format((info) => {
   for (const key of Object.keys(info)) {
-    if (key === 'level' || key === 'message' || key === 'timestamp' || key === 'stack') continue;
-    info[key] = redactValue(info[key], key);
+    if (key === 'level' || key === 'timestamp') continue;
+    if (key === 'message') {
+      if (typeof info.message === 'string') info.message = shortenText(info.message);
+    } else info[key] = safeValue(info[key], key);
   }
   return info;
 });
@@ -107,8 +71,8 @@ const transports = [
     level: 'error',
     format: jsonFormat,
     maxSize: '20m', // 20MB per file
-    maxDays: '30d', // Keep 30 days of logs
-    compress: true, // Gzip old logs
+    maxFiles: '30d', // Keep 30 days of logs
+    zippedArchive: true, // Gzip old logs
   }),
 
   // Combined log file (all levels) - rotated daily
@@ -118,8 +82,8 @@ const transports = [
     level: process.env.LOG_LEVEL || 'debug',
     format: jsonFormat,
     maxSize: '20m',
-    maxDays: '30d',
-    compress: true,
+    maxFiles: '30d',
+    zippedArchive: true,
   }),
 ];
 
@@ -132,8 +96,8 @@ if (process.env.NODE_ENV === 'production') {
       level: 'info',
       format: jsonFormat,
       maxSize: '20m',
-      maxDays: '7d', // Keep info logs for 7 days
-      compress: true,
+      maxFiles: '7d', // Keep info logs for 7 days
+      zippedArchive: true,
     })
   );
 }

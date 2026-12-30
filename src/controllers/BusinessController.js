@@ -12,6 +12,8 @@ const {
   validateBusinessVerification,
   validateReview,
 } = require('../validators/businessValidators');
+const AuditLogger = require('../services/AuditLogger');
+const { savePaper } = require('../utils/privatePapers');
 const winstonLogger = require('../utils/winstonLogger');
 
 function badRequest(res, error) {
@@ -53,7 +55,7 @@ exports.updateProfile = async (req, res, next) => {
 
 exports.getPublicProfile = async (req, res, next) => {
   try {
-    const data = await BusinessProfileService.getPublicProfile(req.params.idOrSlug);
+    const data = await BusinessProfileService.getPublicProfile(req.params.idOrSlug, req);
     res.status(200).json({ success: true, data });
   } catch (error) {
     next(error);
@@ -65,12 +67,25 @@ exports.getPublicProfile = async (req, res, next) => {
  * Upload a logo/banner/verification asset; returns { url, public_id } for
  * inclusion in a profile update or verification submission.
  */
+exports.uploadPaper = async (req, res, next) => {
+  try {
+    if (!req.paper) return badRequest(res, 'Choose a file first');
+    const data = await savePaper(req.user.id, req.paper).catch((error) => {
+      winstonLogger.error('Could not save a business paper', { userId: req.user.id, error: error.message });
+      throw Object.assign(new Error('We couldn’t save that file. Try again in a minute'), { statusCode: 502, code: 'UPLOAD_FAILED' });
+    });
+    res.status(201).json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+};
+
 exports.uploadAsset = async (req, res, next) => {
   try {
     if (!req.file || !req.file.image_url) {
       return res.status(400).json({
         success: false,
-        error: { code: 'NO_FILE', message: 'An image file (field "image") is required' },
+        error: { code: 'NO_FILE', message: 'Choose a picture first' },
       });
     }
     res.status(201).json({
@@ -126,7 +141,7 @@ exports.getCsrReport = async (req, res, next) => {
     if ((req.query.format || '').toLowerCase() === 'csv') {
       const csv = BusinessProfileService.csrReportToCsv(report);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="csr-impact-report.csv"');
+      res.setHeader('Content-Disposition', 'attachment; filename="giving-report.csv"');
       return res.status(200).send(csv);
     }
 
@@ -154,8 +169,8 @@ exports.submitVerification = async (req, res, next) => {
 
 exports.listVerificationQueue = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page, 10) || 1;
-    const limit = parseInt(req.query.limit, 10) || 20;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const status = req.query.status || 'pending';
     const data = await BusinessProfileService.listVerificationQueue({ page, limit, status });
     res.status(200).json({ success: true, ...data });
@@ -175,7 +190,8 @@ exports.reviewVerification = async (req, res, next) => {
       notes: req.body.notes || null,
       rejectionReason: req.body.rejection_reason || null,
     });
-    res.status(200).json({ success: true, message: `Submission ${req.body.decision}`, data });
+    await AuditLogger.record({ req, action: `business_${req.body.decision}`, entityType: 'BusinessVerification', entityId: req.params.submissionId });
+    res.status(200).json({ success: true, data });
   } catch (error) {
     next(error);
   }
@@ -186,8 +202,9 @@ exports.setSuspension = async (req, res, next) => {
     const data = await BusinessProfileService.setSuspension(
       req.params.businessId,
       !!req.body.suspend,
-      req.body.reason || null
+      typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 1000) || null : null
     );
+    await AuditLogger.record({ req, action: req.body.suspend ? 'business_suspended' : 'business_restored', entityType: 'BusinessProfile', entityId: req.params.businessId });
     res.status(200).json({ success: true, data });
   } catch (error) {
     next(error);

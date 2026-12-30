@@ -28,7 +28,7 @@ const createVolunteerOfferSchema = z.object({
   availabilityStartDate: z
     .string()
     .datetime()
-    .refine(val => new Date(val) > new Date(), 'Start date must be in the future'),
+    .refine(val => new Date(val) > new Date(Date.now() - 24 * 60 * 60 * 1000), 'Start date can’t be in the past'),
   availabilityEndDate: z
     .string()
     .datetime(),
@@ -52,9 +52,9 @@ const createVolunteerOfferSchema = z.object({
     .min(1, 'Email is required'),
   contactPhone: z
     .string()
-    .min(10, 'Phone number must be at least 10 digits')
     .max(20, 'Phone number must not exceed 20 characters')
-    .refine((val) => /^[\d\s\-\+\(\)]+$/.test(val), 'Invalid phone number format'),
+    .refine((val) => !val || (/^[\d\s\-+()]+$/.test(val) && val.replace(/\D/g, '').length >= 10), 'Enter the full phone number, including the area code')
+    .optional(),
 }).refine(
   (data) => new Date(data.availabilityEndDate) > new Date(data.availabilityStartDate),
   { message: 'End date must be after start date', path: ['availabilityEndDate'] }
@@ -79,40 +79,23 @@ const getVolunteerOfferSchema = z.object({
 });
 
 // Accept Volunteer Offer Schema
+const offerNote = (max) => z.string().trim().max(max, `Keep your note under ${max} characters`).optional();
+
 const acceptVolunteerOfferSchema = z.object({
-  offerId: z.string().min(1, 'Offer ID is required').transform(v => v.trim()),
-  startDate: z
-    .string()
-    .datetime()
-    .optional()
-    .default(() => new Date().toISOString()),
+  offerId: z.string().trim().min(1),
+  notes: offerNote(500),
 });
 
-// Decline Volunteer Offer Schema
-const declineVolunteerOfferSchema = z.object({
-  offerId: z.string().min(1, 'Offer ID is required').transform(v => v.trim()),
-  reason: z
-    .string()
-    .min(5, 'Reason must be at least 5 characters')
-    .max(500, 'Reason cannot exceed 500 characters')
-    .transform(v => v.trim()),
-});
+const declineVolunteerOfferSchema = z
+  .object({ offerId: z.string().trim().min(1), reason: offerNote(500), declineReason: offerNote(500) })
+  .transform((d) => ({ offerId: d.offerId, reason: d.reason || d.declineReason }));
 
-// Complete Volunteer Offer Schema
 const completeVolunteerOfferSchema = z.object({
-  offerId: z.string().min(1, 'Offer ID is required').transform(v => v.trim()),
-  actualHours: z
-    .number()
-    .min(0.5, 'Hours must be at least 0.5')
-    .max(500, 'Hours cannot exceed 500'),
-  completionNotes: z
-    .string()
-    .min(10, 'Completion notes must be at least 10 characters')
-    .max(1000, 'Completion notes cannot exceed 1000 characters')
-    .transform(v => v.trim()),
+  offerId: z.string().trim().min(1),
+  actualHours: z.coerce.number().min(0, 'Hours can’t be less than 0').max(300, 'Hours can’t be more than 300').optional(),
+  notes: offerNote(500),
 });
 
-// Get My Offers Schema
 const getMyOffersSchema = z.object({
   status: z.enum(['pending', 'accepted', 'declined', 'completed', 'expired']).optional(),
   page: z.coerce.number().min(1, 'Page must be at least 1').default(1),
@@ -163,7 +146,7 @@ const validateCreateVolunteerOffer = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid volunteer offer data',
+      message: error.errors?.[0]?.message || 'Invalid volunteer offer data',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,
@@ -180,7 +163,7 @@ const validateGetCampaignVolunteers = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid parameters',
+      message: error.errors?.[0]?.message || 'Invalid parameters',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,
@@ -197,7 +180,7 @@ const validateGetVolunteerOffer = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid offer ID',
+      message: error.errors?.[0]?.message || 'Invalid offer ID',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,
@@ -214,7 +197,7 @@ const validateAcceptVolunteerOffer = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid acceptance data',
+      message: error.errors?.[0]?.message || 'Invalid acceptance data',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,
@@ -231,7 +214,7 @@ const validateDeclineVolunteerOffer = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid decline data',
+      message: error.errors?.[0]?.message || 'Invalid decline data',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,
@@ -248,7 +231,7 @@ const validateCompleteVolunteerOffer = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid completion data',
+      message: error.errors?.[0]?.message || 'Invalid completion data',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,
@@ -265,7 +248,7 @@ const validateGetMyOffers = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid parameters',
+      message: error.errors?.[0]?.message || 'Invalid parameters',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,
@@ -282,7 +265,7 @@ const validateGetVolunteerMetrics = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid campaign ID',
+      message: error.errors?.[0]?.message || 'Invalid campaign ID',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,
@@ -299,7 +282,7 @@ const validateAddVolunteerReview = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid review data',
+      message: error.errors?.[0]?.message || 'Invalid review data',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,
@@ -316,7 +299,7 @@ const validateAddVolunteerFeedback = (data) => {
     return {
       success: false,
       error: 'VALIDATION_ERROR',
-      message: 'Invalid feedback data',
+      message: error.errors?.[0]?.message || 'Invalid feedback data',
       details: error.errors.map(e => ({
         field: e.path.join('.'),
         message: e.message,

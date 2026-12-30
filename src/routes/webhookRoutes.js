@@ -118,62 +118,6 @@ router.post('/stripe', express.raw({ type: 'application/json' }), async (req, re
   }
 });
 
-/**
- * POST /webhooks/test
- * 
- * Test endpoint for development
- * Manually trigger webhook event handling
- * 
- * Body: {
- *   "type": "payment_intent.succeeded",
- *   "data": {
- *     "object": {
- *       "id": "pi_test123",
- *       "status": "succeeded",
- *       "amount": 50000,
- *       "customer": "cus_test123",
- *       "metadata": {
- *         "donationId": "507f...",
- *         "type": "donation"
- *       }
- *     }
- *   }
- * }
- */
-router.post('/test', async (req, res) => {
-  try {
-    if (process.env.NODE_ENV === 'production') {
-      return res.status(403).json({
-        error: 'Test webhook not available in production'
-      });
-    }
-
-    const event = req.body;
-
-    winstonLogger.info('Test webhook received', {
-      eventType: event.type
-    });
-
-    // Process event
-    if (event.type === 'payment_intent.succeeded' || event.type === 'payment_intent.payment_failed') {
-      await PaymentProcessingService.handlePaymentIntentWebhook(event.data.object);
-    }
-
-    res.status(200).json({
-      received: true,
-      eventType: event.type
-    });
-  } catch (error) {
-    winstonLogger.error('Test webhook error', {
-      error: error.message
-    });
-
-    res.status(500).json({
-      error: error.message
-    });
-  }
-});
-
 // ── Persona identity webhooks (Phase 2) ────────────────────────────────
 // `express.raw` MUST be scoped to this route (NOT global) so the HMAC
 // signature verification sees the untouched request bytes. The Stripe mount

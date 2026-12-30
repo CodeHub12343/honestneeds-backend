@@ -70,11 +70,13 @@ class StripeBoostService {
         payment_status: 'pending',
       });
 
-      if (existingBoost) {
-        return {
-          checkout_session_id: existingBoost.stripe_session_id,
-          checkout_url: `${baseUrl}/checkout/${existingBoost.stripe_session_id}`,
-        };
+      // Someone who backed out can carry on with the same payment page while it is
+      // still open. Once Stripe has closed it, start a fresh one below.
+      if (existingBoost?.stripe_session_id) {
+        const open = await stripe.checkout.sessions.retrieve(existingBoost.stripe_session_id).catch(() => null);
+        if (open?.status === 'open' && open.url) {
+          return { checkout_session_id: open.id, checkout_url: open.url, tier };
+        }
       }
 
       // Create line item

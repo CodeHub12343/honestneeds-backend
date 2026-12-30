@@ -15,6 +15,7 @@ const { validateCampaignCreation, validateCampaignUpdate } = require('../validat
 const { EventEmitter } = require('events');
 const winstonLogger = require('../utils/winstonLogger');
 const { encryptField, maybeDecrypt } = require('../utils/fieldEncryption');
+const { countView } = require('../utils/viewCounter');
 
 // CF-7 / U-2: payment-method fields that are PII and must be encrypted at rest.
 // Handles meant to be shown to donors (username, email, cashtag, account_holder,
@@ -22,11 +23,58 @@ const { encryptField, maybeDecrypt } = require('../utils/fieldEncryption');
 const SENSITIVE_PAYMENT_FIELDS = ['account_number', 'routing_number', 'wallet_address'];
 
 // CE-1 / U-3: fields a creator may edit while a campaign is LIVE (active/paused).
-// Title, goals, location, need_type, campaign_type are locked once live so donors
+// Title, goals, location, length and campaign_type are locked once live so donors
 // can trust the campaign they backed isn't materially changed underneath them
 // (goal increases go through the dedicated increaseGoal flow). Draft campaigns
 // remain fully editable.
-const LIVE_EDITABLE_FIELDS = ['description', 'image_url', 'tags', 'category', 'geographic_scope', 'payment_methods'];
+const LIVE_EDITABLE_FIELDS = ['description', 'image_url', 'tags', 'image_public_id', 'category', 'need_type', 'geographic_scope', 'payment_methods'];
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_GOAL_CENTS = 100000000; // $1,000,000
+
+/** An error whose message is meant for the person who caused it. */
+const refuse = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+
+/** How long a campaign should run: what its owner chose, or 30 days. */
+const daysFor = (c) => {
+  const chosen = c.duration_days || (c.start_date && c.end_date ? Math.round((new Date(c.end_date) - new Date(c.start_date)) / DAY_MS) : 0);
+  return chosen >= 7 && chosen <= 365 ? chosen : 30;
+};
+
+/** Forms with a photo arrive as text, so lists and objects need reading back. */
+function readFormFields(data) {
+  const out = { ...data };
+  if (typeof out.tags === 'string') {
+    out.tags = out.tags.split(',').map((t) => t.trim()).filter(Boolean);
+  }
+  // Never log these when they fail: payment methods hold account numbers.
+  for (const field of ['location', 'goals', 'payment_methods']) {
+    if (typeof out[field] !== 'string') continue;
+    try {
+      out[field] = JSON.parse(out[field]);
+    } catch {
+      throw refuse(400, `We couldn’t read the ${field.replace('_', ' ')} you sent`);
+    }
+  }
+  return out;
+}
+
+/** Payment details as they are stored: the sensitive parts are encrypted. */
+const toStoredPaymentMethods = (methods) =>
+  methods.map((method) => ({
+    type: method.type,
+    username: method.username || undefined,
+    email: method.email || undefined,
+    cashtag: method.cashtag || undefined,
+    wallet_address: method.wallet_address ? encryptField(method.wallet_address) : undefined,
+    crypto_type: method.crypto_type || undefined,
+    account_number: method.account_number ? encryptField(method.account_number) : undefined,
+    routing_number: method.routing_number ? encryptField(method.routing_number) : undefined,
+    account_holder: method.account_holder || undefined,
+    phone: method.phone || undefined,
+    details: method.details || undefined,
+    is_primary: method.is_primary || false,
+  }));
 
 // Create event emitter for campaign events
 const campaignEventEmitter = new EventEmitter();
@@ -183,41 +231,7 @@ class CampaignService {
       });
 
       // Parse FormData string fields back to objects/arrays
-      const parsedData = { ...data };
-
-      // Parse tags from CSV string to array
-      if (typeof data.tags === 'string') {
-        parsedData.tags = data.tags ? data.tags.split(',').filter((t) => t.trim()) : [];
-      }
-
-      // Parse location from JSON string to object
-      if (typeof data.location === 'string') {
-        try {
-          parsedData.location = JSON.parse(data.location);
-        } catch (e) {
-          winstonLogger.warn('📋 CampaignService: Failed to parse location JSON', { error: e.message });
-        }
-      }
-
-      // Parse goals from JSON string to array
-      if (typeof data.goals === 'string') {
-        try {
-          parsedData.goals = JSON.parse(data.goals);
-        } catch (e) {
-          winstonLogger.warn('📋 CampaignService: Failed to parse goals JSON', { error: e.message });
-        }
-      }
-
-      // Parse payment_methods from JSON string to array.
-      // U-7: NEVER log the raw string or parsed values — they contain bank
-      // account/routing numbers and crypto wallets.
-      if (typeof data.payment_methods === 'string') {
-        try {
-          parsedData.payment_methods = JSON.parse(data.payment_methods);
-        } catch (e) {
-          winstonLogger.warn('📋 CampaignService: Failed to parse payment_methods JSON', { error: e.message });
-        }
-      }
+      const parsedData = readFormFields(data);
 
       // Parse campaign_type (for sharing campaigns)
       if (data.campaign_type) {
@@ -364,33 +378,7 @@ class CampaignService {
       });
 
       // CF-7: store payment methods with sensitive PII encrypted at rest.
-      const processedPaymentMethods = normalizedData.payment_methods.map((method, idx) => {
-        winstonLogger.info('💳 [createCampaign] Storing payment method (PII encrypted at rest)', {
-          index: idx,
-          type: method.type,
-          hasUsername: !!method.username,
-          hasEmail: !!method.email,
-          hasCashtag: !!method.cashtag,
-          hasWalletAddress: !!method.wallet_address,
-          hasAccountNumber: !!method.account_number,
-          hasRoutingNumber: !!method.routing_number,
-          isPrimary: method.is_primary,
-        });
-
-        return {
-          type: method.type,
-          username: method.username || undefined,
-          email: method.email || undefined,
-          cashtag: method.cashtag || undefined,
-          wallet_address: method.wallet_address ? encryptField(method.wallet_address) : undefined,
-          account_number: method.account_number ? encryptField(method.account_number) : undefined,
-          routing_number: method.routing_number ? encryptField(method.routing_number) : undefined,
-          account_holder: method.account_holder || undefined,
-          phone: method.phone || undefined,
-          details: method.details || undefined,
-          is_primary: method.is_primary || false,
-        };
-      });
+      const processedPaymentMethods = toStoredPaymentMethods(normalizedData.payment_methods);
 
       // Generate unique campaign ID
       let campaign_id = CampaignService.generateCampaignId();
@@ -416,8 +404,9 @@ class CampaignService {
         tags: normalizedData.tags || [],
         category: normalizedData.category,
         image_url: normalizedData.image_url,
-        start_date: normalizedData.start_date,
-        end_date: normalizedData.end_date,
+        image_public_id: normalizedData.image_public_id,
+        // The dates themselves are set when it's published
+        duration_days: daysFor(normalizedData),
         language: normalizedData.language || 'en',
         currency: normalizedData.currency || 'USD',
         status: 'draft',
@@ -647,7 +636,7 @@ class CampaignService {
       }
 
       // Validate update schema
-      const validationResult = validateCampaignUpdate(data);
+      const validationResult = validateCampaignUpdate(readFormFields(data));
       if (!validationResult.success) {
         const error = new Error('Campaign update validation failed');
         error.statusCode = 400;
@@ -675,7 +664,7 @@ class CampaignService {
       // Payment methods are summarized (count only) — never log the PII values.
       const auditBefore = {};
       const auditAfter = {};
-      const trackedScalars = ['title', 'description', 'category', 'geographic_scope', 'image_url'];
+      const trackedScalars = ['title', 'description', 'need_type', 'category', 'geographic_scope', 'image_url', 'duration_days'];
       for (const f of trackedScalars) {
         if (normalizedData[f] !== undefined && String(campaign[f] ?? '') !== String(normalizedData[f] ?? '')) {
           auditBefore[f] = campaign[f];
@@ -701,41 +690,17 @@ class CampaignService {
       if (normalizedData.location !== undefined) campaign.location = normalizedData.location;
       if (normalizedData.geographic_scope !== undefined) campaign.geographic_scope = normalizedData.geographic_scope;
       if (normalizedData.category !== undefined) campaign.category = normalizedData.category;
-      if (normalizedData.image_url !== undefined) campaign.image_url = normalizedData.image_url;
+      if (normalizedData.need_type !== undefined) campaign.need_type = normalizedData.need_type;
+      if (normalizedData.duration_days !== undefined) campaign.duration_days = normalizedData.duration_days;
+      if (normalizedData.image_url !== undefined) {
+        campaign.image_url = normalizedData.image_url;
+        campaign.image_public_id = normalizedData.image_public_id;
+      }
       if (normalizedData.tags !== undefined) campaign.tags = normalizedData.tags;
 
       // Handle payment methods update (store as plain text, no encryption)
       if (normalizedData.payment_methods) {
-        winstonLogger.info('💳 [updateCampaign] Updating payment methods (PII encrypted at rest)', {
-          methodsCount: normalizedData.payment_methods.length,
-        });
-
-        campaign.payment_methods = normalizedData.payment_methods.map((method, idx) => {
-          winstonLogger.info('💳 [updateCampaign] Storing payment method (PII encrypted at rest)', {
-            index: idx,
-            type: method.type,
-            hasUsername: !!method.username,
-            hasEmail: !!method.email,
-            hasCashtag: !!method.cashtag,
-            hasWalletAddress: !!method.wallet_address,
-            hasAccountNumber: !!method.account_number,
-            isPrimary: method.is_primary,
-          });
-
-          return {
-            type: method.type,
-            username: method.username || undefined,
-            email: method.email || undefined,
-            cashtag: method.cashtag || undefined,
-            wallet_address: method.wallet_address ? encryptField(method.wallet_address) : undefined,
-            account_number: method.account_number ? encryptField(method.account_number) : undefined,
-            routing_number: method.routing_number ? encryptField(method.routing_number) : undefined,
-            account_holder: method.account_holder || undefined,
-            phone: method.phone || undefined,
-            details: method.details || undefined,
-            is_primary: method.is_primary || false,
-          };
-        });
+        campaign.payment_methods = toStoredPaymentMethods(normalizedData.payment_methods);
       }
 
       // Save updated campaign
@@ -886,7 +851,7 @@ class CampaignService {
    * @returns {Object} - Campaign object
    * @throws {Error} - If campaign not found
    */
-  static async getCampaign(campaignId, userId = null) {
+  static async getCampaign(campaignId, userId = null, req = null) {
     try {
       let campaign = await Campaign.findByIdOrCampaignId(campaignId);
 
@@ -906,30 +871,16 @@ class CampaignService {
         throw error;
       }
 
-      // Increment view count if not owned by creator
-      if (userId && !campaign.isOwnedBy(userId)) {
-        campaign.view_count += 1;
-        await campaign.save();
-
-        // Attribute the view to an active boost (powers the boost dashboard's
-        // "Views" stat). Best-effort — never fail a campaign load over tracking.
-        try {
-          const CampaignBoost = require('../models/CampaignBoost');
-          await CampaignBoost.recordBoostEvent(campaign._id, 'view');
-        } catch (boostErr) {
-          winstonLogger.warn('getCampaign: boost view tracking failed (non-fatal)', {
-            error: boostErr.message,
-            campaignId: campaign._id,
-          });
-        }
-      }
+      if (req) await countView(campaign, req);
+      // Only the owner gets the full details here, to edit them. Someone giving
+      // asks for them separately (getWaysToPay), once they've logged in.
 
       winstonLogger.info('Campaign retrieved', {
         campaign_id: campaign.campaign_id,
         requested_by: userId || 'anonymous',
       });
 
-      return CampaignService.sanitizeCampaignForResponse(campaign);
+      return CampaignService.sanitizeCampaignForResponse(campaign, { publicPayments: !isOwner });
     } catch (error) {
       winstonLogger.error('Error retrieving campaign', {
         error: error.message,
@@ -950,6 +901,7 @@ class CampaignService {
       const startTime = Date.now()
       const {
         userId = null,
+        viewerId = null,
         status = null,
         needType = null,
         geographicScope = null,
@@ -971,17 +923,18 @@ class CampaignService {
       });
 
       if (userId) {
-        // Convert userId string to MongoDB ObjectId for proper querying
+        if (!mongoose.isValidObjectId(userId)) return { campaigns: [], total: 0, skip, limit };
         match.creator_id = new mongoose.Types.ObjectId(userId);
-      } else {
-        // CF-6 / U-4: public browse never shows moderation-rejected campaigns.
-        // (Creators listing their own — userId set — still see all their statuses.)
-        match['moderation.review_status'] = { $ne: 'rejected' };
       }
 
-      // Only filter by status if it's NOT 'all' (treat 'all' as no filter)
-      if (status && status !== 'all') {
-        match.status = status;
+      const listed = ['active', 'completed'];
+      if (userId && String(viewerId) === String(userId)) {
+        // Your own list has everything in it, drafts included.
+        if (status && status !== 'all') match.status = status;
+      } else {
+        match['moderation.review_status'] = { $ne: 'rejected' };
+        if (status === 'all') match.status = { $in: listed };
+        else match.status = listed.includes(status) ? status : 'active';
       }
 
       // Category filter — accept a single value OR an array (multi-select). An
@@ -1245,33 +1198,10 @@ class CampaignService {
         throw error;
       }
 
-      // ✅ PRODUCTION FIX: Calculate and set start_date and end_date
       const now = new Date();
       const start_date = new Date(now);
-      
-      // Calculate end_date: start_date + duration_days (default 30 if not specified)
-      let durationDays = 30; // Default duration
-      
-      // Try to determine duration from goals if available
-      if (campaign.goals && Array.isArray(campaign.goals) && campaign.goals.length > 0) {
-        const fundraisingGoal = campaign.goals.find(g => g.goal_type === 'fundraising');
-        if (fundraisingGoal && fundraisingGoal.duration_days) {
-          durationDays = parseInt(fundraisingGoal.duration_days, 10);
-        }
-      }
-
-      // ✅ PRODUCTION: Validate duration bounds (7-365 days)
-      if (isNaN(durationDays) || durationDays < 7 || durationDays > 365) {
-        winstonLogger.warn('🔴 CampaignService.publishCampaign: Invalid duration, using default', {
-          campaign_id: campaign.campaign_id,
-          attempted_duration: durationDays,
-          using_default: true,
-        });
-        durationDays = 30 ;
-      }
-
-      // Calculate end date: start date + duration in milliseconds
-      const durationMs = durationDays * 24 * 60 * 60 * 1000;
+      const durationDays = daysFor(campaign);
+      const durationMs = durationDays * DAY_MS;
       const end_date = new Date(start_date.getTime() + durationMs);
 
       winstonLogger.info('✅ CampaignService.publishCampaign: Dates calculated', {
@@ -1285,6 +1215,7 @@ class CampaignService {
 
       // ✅ PRODUCTION: Update campaign with all publishing fields
       campaign.status = 'active';
+      campaign.duration_days = durationDays;
       campaign.start_date = start_date; // ✅ NEW: Set activation start time
       campaign.end_date = end_date;     // ✅ NEW: Set campaign expiration
       campaign.published_at = now;       // Timeline reference
@@ -1307,6 +1238,7 @@ class CampaignService {
       campaignEventEmitter.emit('campaign:published', {
         campaign_id: campaign.campaign_id,
         creator_id: campaign.creator_id,
+        title: campaign.title,
         start_date: campaign.start_date,
         end_date: campaign.end_date,
         duration_days: durationDays,
@@ -1369,11 +1301,13 @@ class CampaignService {
       }
 
       campaign.status = 'paused';
+      campaign.paused_at = new Date();
       await campaign.save();
 
       campaignEventEmitter.emit('campaign:paused', {
         campaign_id: campaign.campaign_id,
         creator_id: campaign.creator_id,
+        title: campaign.title,
         timestamp: new Date(),
       });
 
@@ -1417,9 +1351,21 @@ class CampaignService {
       }
 
       if (campaign.status !== 'draft') {
-        const error = new Error('Only draft campaigns can be deleted');
-        error.statusCode = 400;
-        throw error;
+        // Once someone has given, or is owed for sharing, there has to be a
+        // record they can come back to.
+        const Transaction = require('../models/Transaction');
+        const gifts = await Transaction.exists({
+          campaign_id: campaign._id,
+          status: { $nin: ['failed', 'rejected'] },
+        });
+        if (gifts || campaign.share_config?.committed_total > 0) {
+          throw refuse(
+            400,
+            campaign.status === 'active' || campaign.status === 'paused'
+              ? 'People have already supported this campaign, so it can’t be deleted. You can finish it instead.'
+              : 'People supported this campaign, so it stays as a record for them.'
+          );
+        }
       }
 
       await campaign.softDelete();
@@ -1456,7 +1402,7 @@ class CampaignService {
    * @returns {Object} - Sanitized campaign object
    */
   static sanitizeCampaignForResponse(campaign, opts = {}) {
-    const { maskPayments = false } = opts;
+    const { maskPayments = false, publicPayments = false } = opts;
     const campaignObj = campaign.toObject ? campaign.toObject() : campaign;
 
     // SF-1: the dollar meter ALWAYS uses the fundraising goal(s) — never the
@@ -1509,6 +1455,16 @@ class CampaignService {
       campaignObj.total_donations = campaignObj.metrics.total_donations;
     }
 
+    // Totals are public. Which accounts gave or prayed isn't.
+    if (campaignObj.metrics?.unique_supporters) {
+      const { unique_supporters: givers, ...metrics } = campaignObj.metrics;
+      campaignObj.metrics = { ...metrics, supporter_count: givers.length };
+    }
+    if (campaignObj.prayer_metrics?.unique_supporters_prayed) {
+      const { unique_supporters_prayed: _people, ...prayers } = campaignObj.prayer_metrics;
+      campaignObj.prayer_metrics = prayers;
+    }
+
     // Calculate and ensure average_donation is present
     if (campaignObj.metrics?.total_donations > 0 && !campaignObj.average_donation) {
       campaignObj.average_donation = Math.round(campaignObj.metrics.total_donation_amount / campaignObj.metrics.total_donations);
@@ -1520,6 +1476,29 @@ class CampaignService {
     // (public-safe whitelist) to avoid bulk exposure.
     if (campaignObj.payment_methods) {
       campaignObj.payment_methods = campaignObj.payment_methods.map((method) => {
+        // List/browse: only which ways to pay exist. Handles, emails and phone
+        // numbers belong on the campaign's own page, not in a bulk list.
+        if (maskPayments) {
+          return {
+            type: method.type,
+            is_primary: method.is_primary,
+            has_bank_details: !!(method.account_number || method.routing_number),
+            has_wallet: !!method.wallet_address,
+          };
+        }
+
+        // Usernames are public by nature. Anything that leads to a person or
+        // their bank isn't.
+        if (publicPayments) {
+          return {
+            type: method.type,
+            username: method.username?.includes('@', 1) || /\d{7}/.test(method.username || '') ? undefined : method.username,
+            cashtag: method.cashtag,
+            crypto_type: method.crypto_type,
+            is_primary: method.is_primary,
+          };
+        }
+
         const base = {
           type: method.type,
           username: method.username,
@@ -1531,18 +1510,9 @@ class CampaignService {
           is_primary: method.is_primary,
         };
 
-        if (maskPayments) {
-          // List/browse: do not expose bank/crypto PII at all.
-          base.wallet_address = undefined;
-          base.account_number = undefined;
-          base.routing_number = undefined;
-          base.has_bank_details = !!(method.account_number || method.routing_number);
-          base.has_wallet = !!method.wallet_address;
-          return base;
-        }
-
         // Detail: decrypt PII for display (legacy plaintext passes through).
         base.wallet_address = method.wallet_address ? maybeDecrypt(method.wallet_address) : undefined;
+        base.crypto_type = method.crypto_type;
         base.account_number = method.account_number ? maybeDecrypt(method.account_number) : undefined;
         base.routing_number = method.routing_number ? maybeDecrypt(method.routing_number) : undefined;
         return base;
@@ -1550,6 +1520,17 @@ class CampaignService {
     }
 
     return campaignObj;
+  }
+
+  /**
+   * Where to send a gift, for someone who is giving right now.
+   */
+  static async getWaysToPay(campaignId) {
+    const campaign = await Campaign.findByIdOrCampaignId(campaignId);
+    if (!campaign || campaign.is_deleted || campaign.status !== 'active') {
+      throw Object.assign(new Error('This campaign isn’t taking donations'), { statusCode: 404, code: 'NOT_TAKING_GIFTS' });
+    }
+    return CampaignService.sanitizeCampaignForResponse(campaign).payment_methods || [];
   }
 
   /**
@@ -1586,6 +1567,10 @@ class CampaignService {
         throw error;
       }
 
+      if (!['active', 'paused'].includes(campaign.status)) {
+        throw refuse(400, 'Only a live or paused campaign can be finished');
+      }
+
       campaign.status = 'completed';
       campaign.completed_at = new Date();
       await campaign.save();
@@ -1616,7 +1601,7 @@ class CampaignService {
         campaign_id: campaign.campaign_id,
         creator_id: campaign.creator_id,
         title: campaign.title,
-        total_raised: campaign.total_donation_amount_cents,
+        total_raised: campaign.metrics?.total_donation_amount || 0,
         timestamp: new Date(),
       });
 
@@ -1665,6 +1650,21 @@ class CampaignService {
         throw error;
       }
 
+      if (campaign.moderation?.review_status === 'rejected') {
+        throw refuse(403, 'This campaign was turned down during review, so it can’t go live. Contact support if you think that’s wrong.');
+      }
+
+      if (campaign.moderation?.paused_by_staff) {
+        throw refuse(403, 'Our team paused this campaign, so only they can start it again. Contact support to talk about it.');
+      }
+
+      // Give back the days it spent paused
+      if (campaign.end_date) {
+        const since = campaign.paused_at || campaign.updated_at || new Date();
+        campaign.end_date = new Date(campaign.end_date.getTime() + Math.max(0, Date.now() - since.getTime()));
+        if (campaign.end_date <= new Date()) throw refuse(400, 'This campaign has reached its end date, so it can’t start again');
+      }
+      campaign.paused_at = undefined;
       campaign.status = 'active';
       await campaign.save();
 
@@ -1714,19 +1714,13 @@ class CampaignService {
         throw error;
       }
 
-      // F-3: gate on campaign_type (the 'fundraising' | 'sharing' discriminator),
-      // NOT need_type (a 67-value category enum that is never literally 'fundraising').
-      if (campaign.campaign_type !== 'fundraising') {
-        const error = new Error('Goal increase is only available for fundraising campaigns');
-        error.statusCode = 400;
-        throw error;
+      if (!['active', 'paused'].includes(campaign.status)) {
+        throw refuse(400, 'You can only raise the goal while a campaign is live or paused');
       }
 
-      if (campaign.status === 'draft') {
-        const error = new Error('Cannot increase goal for campaigns in this status');
-        error.statusCode = 400;
-        throw error;
-      }
+      // Share-to-earn campaigns can have a donation goal too
+      const fundraisingGoal = (campaign.goals || []).find((g) => g.goal_type === 'fundraising');
+      if (!fundraisingGoal) throw refuse(400, 'This campaign has no donation goal to raise');
 
       const newGoalAmount = Math.round(data.newGoalAmount * 100); // Convert dollars to cents
       if (newGoalAmount <= 0) {
@@ -1735,19 +1729,16 @@ class CampaignService {
         throw error;
       }
 
-      // F-3: target the actual fundraising goal in goals[], not blindly goals[0].
-      const fundraisingGoal = CampaignMetricsService.resolveFundraisingGoal(campaign);
-      const currentGoal = fundraisingGoal ? fundraisingGoal.target_amount || 0 : 0;
+      if (newGoalAmount > MAX_GOAL_CENTS) throw refuse(400, 'The largest goal is $1,000,000');
+
+      const currentGoal = fundraisingGoal.target_amount || 0;
       if (newGoalAmount <= currentGoal) {
         const error = new Error('New goal must be higher than current goal');
         error.statusCode = 400;
         throw error;
       }
 
-      // Update the resolved fundraising goal's target.
-      if (fundraisingGoal) {
-        fundraisingGoal.target_amount = newGoalAmount;
-      }
+      fundraisingGoal.target_amount = newGoalAmount;
 
       campaign.goal_increased_at = new Date();
       campaign.goal_increase_count = (campaign.goal_increase_count || 0) + 1;
@@ -1786,7 +1777,7 @@ class CampaignService {
    */
   static async getCampaignStats(campaignId, userId = null) {
     try {
-      let campaign = await Campaign.findByIdOrCampaignId(campaignId);
+      const campaign = await Campaign.findByIdOrCampaignId(campaignId);
 
       if (!campaign) {
         const error = new Error('Campaign not found');
@@ -2041,10 +2032,7 @@ class CampaignService {
         status: { $in: ['active'] },
         // CF-6 / U-4: never surface moderation-rejected campaigns publicly.
         'moderation.review_status': { $ne: 'rejected' },
-        $or: [
-          { need_type: campaign.need_type }, // Same need type
-          { category: campaign.category }, // Same category
-        ],
+        $or: [{ need_type: campaign.need_type }, ...(campaign.category ? [{ category: campaign.category }] : [])],
       };
 
       // Optionally exclude creator's campaigns
@@ -2056,7 +2044,6 @@ class CampaignService {
       const relatedCampaigns = await Campaign.find(query)
         .sort({ engagement_score: -1, published_at: -1 })
         .limit(limit)
-        .select(['campaign_id', 'title', 'description', 'need_type', 'category', 'image_url', 'view_count', 'engagement_score'])
         .lean();
 
       winstonLogger.info('Related campaigns retrieved', {
@@ -2065,8 +2052,8 @@ class CampaignService {
       });
 
       return relatedCampaigns.map((c) => ({
-        ...c,
-        id: c._id || c.campaign_id,
+        ...CampaignService.sanitizeCampaignForResponse(c, { maskPayments: true }),
+        id: c._id,
       }));
     } catch (error) {
       winstonLogger.error('Error retrieving related campaigns', {
@@ -2159,7 +2146,13 @@ class CampaignService {
         'individual_disability_support',
         'individual_mental_health',
         'individual_addiction_recovery',
+        'individual_housing',
+        'individual_job_retraining',
+        'individual_legal_support',
+        'individual_financial_assistance',
+        'individual_personal_development',
       ],
+      other: ['other'],
     };
 
     winstonLogger.debug('Need types retrieved');
@@ -2232,31 +2225,25 @@ class CampaignService {
       sortField = 'title';
       sortOrder = -1;
     } else if (sort === 'raised-desc') {
-      sortField = 'total_funds_raised';
+      sortField = 'metrics.total_donation_amount';
       sortOrder = -1;
     } else if (sort === 'raised-asc') {
-      sortField = 'total_funds_raised';
+      sortField = 'metrics.total_donation_amount';
       sortOrder = 1;
     }
 
-    // Convert userId string to MongoDB ObjectId for proper querying
-    const creatorObjectId = new mongoose.Types.ObjectId(userId);
+    const query = { creator_id: new mongoose.Types.ObjectId(userId), is_deleted: { $ne: true } };
+    if (options.status && options.status !== 'all') query.status = options.status;
+    if (options.search) query.title = new RegExp(String(options.search).trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
 
-    // Query campaigns for this user
-    const campaigns = await Campaign.find({
-      creator_id: creatorObjectId,
-      deleted_at: null,
-    })
-      .sort({ [sortField]: sortOrder })
-      .skip(skip)
-      .limit(limit)
-      .lean();
-
-    // Get total count for pagination
-    const total = await Campaign.countDocuments({
-      creator_id: creatorObjectId,
-      deleted_at: null,
-    });
+    const [campaigns, total] = await Promise.all([
+      Campaign.find(query)
+        .sort({ [sortField]: sortOrder, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      Campaign.countDocuments(query),
+    ]);
 
     const totalPages = Math.ceil(total / limit);
 
@@ -2269,36 +2256,36 @@ class CampaignService {
 
     return {
       campaigns: campaigns.map((campaign) => {
-        // Calculate total goal amount (sum of all goals' target amounts)
-        const totalGoal = campaign.goals && campaign.goals.length > 0
-          ? campaign.goals.reduce((sum, goal) => sum + (goal.target_amount || 0), 0)
-          : 0;
-
-        // Calculate current amount raised (sum of all goals' current amounts)
-        const totalRaised = campaign.goals && campaign.goals.length > 0
-          ? campaign.goals.reduce((sum, goal) => sum + (goal.current_amount || 0), 0)
-          : 0;
-
+        // The same figures the campaign's own page shows
+        const c = CampaignService.sanitizeCampaignForResponse(campaign, { maskPayments: true });
         return {
-          id: campaign._id,
-          title: campaign.title,
-          description: campaign.description,
-          status: campaign.status,
-          need_type: campaign.need_type,
-          category: campaign.category,
-          image_url: campaign.image_url,
-          created_at: campaign.created_at,
-          updated_at: campaign.updated_at,
-          // Add financial data that frontend expects
-          goal_amount: totalGoal,
-          raised_amount: totalRaised,
-          total_funds_raised: campaign.total_funds_raised || 0,
-          supporter_count: campaign.supporter_count || 0,
-          donation_count: campaign.donation_count || 0,
-          // Add campaign type for filtering/display
-          campaign_type: campaign.campaign_type || 'fundraising',
-          budget: campaign.budget || 0,
-          used_budget: campaign.used_budget || 0,
+          id: c._id,
+          campaign_id: c.campaign_id,
+          title: c.title,
+          description: c.description,
+          status: c.status,
+          moderation: { review_status: c.moderation?.review_status, rejection_reason: c.moderation?.rejection_reason },
+          need_type: c.need_type,
+          category: c.category,
+          image_url: c.image_url,
+          campaign_type: c.campaign_type || 'fundraising',
+          created_at: c.created_at,
+          updated_at: c.updated_at,
+          published_at: c.published_at,
+          end_date: c.end_date,
+          paused_at: c.paused_at,
+          duration_days: c.duration_days,
+          goals: c.goals,
+          goal_amount: c.goal_amount,
+          reach_goal: c.reach_goal,
+          raised_amount: c.raised_amount,
+          total_donations: c.metrics?.total_donations || 0,
+          total_donors: c.total_donors || 0,
+          pending_donations: c.metrics?.pending_donations || 0,
+          share_count: c.share_count || 0,
+          view_count: c.view_count || 0,
+          share_config: c.share_config,
+          is_boosted: !!c.is_boosted,
         };
       }),
       pagination: {
@@ -2367,7 +2354,7 @@ class CampaignService {
       const donations = await Transaction.find({
         campaign_id: { $in: campaignIds },
         transaction_type: 'donation',
-        status: { $in: ['pending', 'verified'] }, // Count both pending and verified donations
+        status: 'verified', // a gift counts once the organizer confirms it
       }).lean();
 
       winstonLogger.info('📊 getUserStats: Donations retrieved', {
@@ -2382,7 +2369,7 @@ class CampaignService {
       });
 
       const totalRaised = donations.reduce((sum, d) => sum + (d.amount_cents || 0), 0);
-      const totalDonors = new Set(donations.map((d) => d.supporter_id)).size;
+      const totalDonors = new Set(donations.map((d) => String(d.supporter_id))).size;
 
       winstonLogger.info('📊 getUserStats: Donation aggregation complete', {
         userId,

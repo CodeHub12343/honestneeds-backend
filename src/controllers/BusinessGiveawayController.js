@@ -6,7 +6,7 @@
  */
 
 const BusinessGiveawayService = require('../services/BusinessGiveawayService');
-const { validateGiveawayCreate } = require('../validators/businessValidators');
+const { validateGiveawayCreate, validateGiveawayUpdate } = require('../validators/businessValidators');
 
 function badRequest(res, error) {
   return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: error } });
@@ -27,6 +27,8 @@ exports.create = async (req, res, next) => {
 
 exports.update = async (req, res, next) => {
   try {
+    const check = validateGiveawayUpdate(req.body);
+    if (!check.valid) return badRequest(res, check.error);
     const data = await BusinessGiveawayService.update(req.user.id, req.params.giveawayId, req.body);
     res.status(200).json({ success: true, data });
   } catch (error) {

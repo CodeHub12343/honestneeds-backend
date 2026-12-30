@@ -80,8 +80,8 @@ const ROLES = {
   // Full access to everything, including managing the admin team.
   super_admin: {
     key: 'super_admin',
-    label: 'Super Admin',
-    description: 'Unrestricted access to all admin capabilities.',
+    label: 'Full access',
+    description: 'Can do everything, including changing roles, settings and deleting accounts.',
     permissions: ['*'],
   },
 
@@ -89,7 +89,7 @@ const ROLES = {
   moderator: {
     key: 'moderator',
     label: 'Moderator',
-    description: 'Campaign + content moderation and report handling.',
+    description: 'Looks over campaigns, comments, prayers and videos, and can take them down.',
     permissions: [
       PERMISSIONS.DASHBOARD_VIEW,
       PERMISSIONS.CAMPAIGN_MODERATION_VIEW,
@@ -105,7 +105,7 @@ const ROLES = {
   finance: {
     key: 'finance',
     label: 'Finance',
-    description: 'Financial oversight, refunds, reports and reconciliation.',
+    description: 'Sees every payment, marks gifts as refunded, and looks after the sponsorship pool.',
     permissions: [
       PERMISSIONS.DASHBOARD_VIEW,
       PERMISSIONS.FINANCE_VIEW,
@@ -119,8 +119,8 @@ const ROLES = {
   // Identity / KYC reviewers.
   compliance: {
     key: 'compliance',
-    label: 'Compliance',
-    description: 'ID+ verification review and audit access.',
+    label: 'ID and business checks',
+    description: 'Approves or turns down ID and business checks, and can read the audit log.',
     permissions: [
       PERMISSIONS.DASHBOARD_VIEW,
       PERMISSIONS.VERIFICATION_VIEW,
@@ -135,7 +135,7 @@ const ROLES = {
   support: {
     key: 'support',
     label: 'Support',
-    description: 'User support: view users, handle reports, basic user actions, support tickets.',
+    description: 'Answers messages, sorts reports, and can block or unblock members.',
     permissions: [
       PERMISSIONS.DASHBOARD_VIEW,
       PERMISSIONS.USER_VIEW,
@@ -150,7 +150,7 @@ const ROLES = {
   marketing: {
     key: 'marketing',
     label: 'Marketing',
-    description: 'Compose, schedule and send marketing emails. Not a general admin.',
+    description: 'Sends notices and emails to members, and runs the What’s new page.',
     permissions: [
       PERMISSIONS.DASHBOARD_VIEW,
       PERMISSIONS.MARKETING_VIEW,
@@ -163,7 +163,7 @@ const ROLES = {
   analyst: {
     key: 'analyst',
     label: 'Analyst',
-    description: 'Read-only access to dashboards, finance and audit data.',
+    description: 'Can look at figures, payments and the audit log, but can’t change anything.',
     permissions: [
       PERMISSIONS.DASHBOARD_VIEW,
       PERMISSIONS.FINANCE_VIEW,
@@ -186,8 +186,10 @@ const ROLE_KEYS = Object.keys(ROLES);
  * @param {string[]} adminRoles
  * @returns {Set<string>} set of permission strings (may contain '*')
  */
-function resolvePermissions(adminRoles = []) {
-  const roles = Array.isArray(adminRoles) ? adminRoles : [];
+function resolvePermissions(adminRoles) {
+  // Not loaded isn't the same as empty: never guess in favor of full access.
+  if (!Array.isArray(adminRoles)) return new Set();
+  const roles = adminRoles;
   if (roles.length === 0) {
     return new Set(['*']); // legacy super-admin behaviour
   }

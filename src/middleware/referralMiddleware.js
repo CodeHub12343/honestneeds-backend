@@ -152,7 +152,7 @@ const recordReferralClick = async (req, res) => {
     }
 
     const visitorId = req.user?._id || null;
-    const ipAddress = req.headers['x-forwarded-for'] || req.ip || req.connection.remoteAddress || '';
+    const ipAddress = req.ip || '';
     const userAgent = req.headers['user-agent'] || '';
 
     // Record the click
